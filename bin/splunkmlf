@@ -28,7 +28,7 @@
 
 set -euo pipefail
 
-MLF_VERSION="1.1.0"
+MLF_VERSION="1.2.0"
 
 # ------------------------------- Defaults -------------------------------------
 MLF_HOME="${MLF_HOME:-/opt/SplunkMLF}"

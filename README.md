@@ -36,9 +36,9 @@ Prerequisites: `rsync` (`sudo dnf install -y rsync` or `sudo yum install -y rsyn
 ### Option 1: Download Release Package (No `git` required)
 
 ```bash
-curl -LO https://github.com/Zen1988/SplunkMLF/releases/latest/download/splunkmlf-v1.1.0.tar.gz
-tar -xzf splunkmlf-v1.1.0.tar.gz
-cd splunkmlf-v1.1.0
+curl -LO https://github.com/Zen1988/SplunkMLF/releases/latest/download/splunkmlf-v1.2.0.tar.gz
+tar -xzf splunkmlf-v1.2.0.tar.gz
+cd splunkmlf-v1.2.0
 sudo ./install.sh
 ```
 
@@ -178,3 +178,26 @@ Edit `/opt/SplunkMLF/conf/mlf.conf` to customize global defaults:
 - `BASE_MGMT_PORT`, `BASE_WEB_PORT`, `BASE_APPSERVER_PORT`, `BASE_KVSTORE_PORT` — Starting ports for automatic port allocation
 - `DEFAULT_ENABLE_WEB`, `DEFAULT_DISABLE_KVSTORE` — Defaults for newly provisioned Heavy Forwarders
 - `SYSTEMD_LIMIT_NOFILE`, `SYSTEMD_LIMIT_NPROC`, `SYSTEMD_CPU_QUOTA`, `SYSTEMD_MEMORY_MAX` — Default RHEL `systemd` limits per tenant
+
+---
+
+## Indexer Storage Compression & TSIDX Reduction Helper
+
+Included at `/opt/SplunkMLF/scripts/configure_splunk_compression.sh` (run on **Indexers** or **Cluster Manager**, not Heavy Forwarders):
+
+```bash
+# Audit existing gzip vs zstd buckets and reclaimable .tsidx space (>90 days)
+sudo /opt/SplunkMLF/scripts/configure_splunk_compression.sh audit --reduce-after-days 90
+
+# Preview enabling zstd + tsidxWritingLevel=4 + 90-day TSIDX reduction
+sudo /opt/SplunkMLF/scripts/configure_splunk_compression.sh apply --all --reduce-after-days 90 --dry-run
+
+# Apply to standalone indexer (or use --cluster-app <app_name> on Cluster Manager)
+sudo /opt/SplunkMLF/scripts/configure_splunk_compression.sh apply --all --reduce-after-days 90
+
+# Safely convert an offline legacy gzip bucket to zstd via exporttool + importtool
+sudo /opt/SplunkMLF/scripts/configure_splunk_compression.sh migrate \
+  --bucket /path/to/colddb/db_<latest>_<earliest>_<id> \
+  --index-name main --staging-dir /tmp/splunk_migrate
+```
+

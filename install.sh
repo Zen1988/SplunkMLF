@@ -221,9 +221,12 @@ CHOSEN_INSTANCES="$(normalize_path "$CHOSEN_INSTANCES")"
 CHOSEN_BACKUPS="$(normalize_path "$CHOSEN_BACKUPS")"
 
 log "Installing Splunk Multi Level Forwarder (Splunk MLF) to ${MLF_HOME}..."
-mkdir -p "${MLF_HOME}/bin" "${MLF_HOME}/conf" "$CHOSEN_INSTANCES" "$CHOSEN_BACKUPS"
+mkdir -p "${MLF_HOME}/bin" "${MLF_HOME}/conf" "${MLF_HOME}/scripts" "$CHOSEN_INSTANCES" "$CHOSEN_BACKUPS"
 
 install -m 0755 "${SCRIPT_DIR}/bin/splunkmlf" "${MLF_HOME}/bin/splunkmlf"
+if [[ -f "${SCRIPT_DIR}/scripts/configure_splunk_compression.sh" ]]; then
+  install -m 0755 "${SCRIPT_DIR}/scripts/configure_splunk_compression.sh" "${MLF_HOME}/scripts/configure_splunk_compression.sh"
+fi
 
 if [[ ! -f "${MLF_HOME}/conf/mlf.conf" ]]; then
   install -m 0644 "${SCRIPT_DIR}/conf/mlf.conf" "${MLF_HOME}/conf/mlf.conf"
