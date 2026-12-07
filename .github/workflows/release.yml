@@ -1,0 +1,41 @@
+name: Release Splunk MLF
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Package release tarball and SHA256
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          PKG_NAME="splunkmlf-${TAG}"
+          mkdir -p "dist/${PKG_NAME}/bin" "dist/${PKG_NAME}/conf"
+          install -m 0755 bin/splunkmlf "dist/${PKG_NAME}/bin/splunkmlf"
+          install -m 0755 install.sh    "dist/${PKG_NAME}/install.sh"
+          install -m 0644 conf/mlf.conf "dist/${PKG_NAME}/conf/mlf.conf"
+          install -m 0644 README.md     "dist/${PKG_NAME}/README.md"
+          tar -czf "dist/${PKG_NAME}.tar.gz" -C dist "${PKG_NAME}"
+          (cd dist && sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          PKG_NAME="splunkmlf-${TAG}"
+          gh release create "${TAG}" \
+            --title "Splunk Multi Level Forwarder (Splunk MLF) ${TAG}" \
+            --generate-notes \
+            "dist/${PKG_NAME}.tar.gz" \
+            "dist/${PKG_NAME}.tar.gz.sha256"
