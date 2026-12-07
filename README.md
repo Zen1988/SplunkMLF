@@ -33,6 +33,17 @@
 
 Prerequisites: `rsync` (`sudo dnf install -y rsync` or `sudo yum install -y rsync`) and an existing base Splunk installation (e.g., `/opt/splunk` or `/mnt/opt/splunk`).
 
+### Option 1: Download Release Package (No `git` required)
+
+```bash
+curl -LO https://github.com/Zen1988/SplunkMLF/releases/latest/download/splunkmlf-v1.1.0.tar.gz
+tar -xzf splunkmlf-v1.1.0.tar.gz
+cd splunkmlf-v1.1.0
+sudo ./install.sh
+```
+
+### Option 2: Clone from GitHub
+
 ```bash
 git clone https://github.com/Zen1988/SplunkMLF.git
 cd SplunkMLF
