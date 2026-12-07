@@ -1,0 +1,1412 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Splunk Multi Level Forwarder (Splunk MLF)
+#
+# Scale Splunk Heavy Forwarder on a single Red Hat Enterprise Linux (RHEL 7/8/9)
+# host by running isolated, multi-tenant Splunk instances managed under
+# /opt/SplunkMLF with dedicated systemd services (e.g., splunk_app1.service)
+# and a persistent instance registry (/opt/SplunkMLF/conf/instances.db).
+#
+# Commands:
+#   provision <name>    Provision a new tenant HF instance (or update if it
+#                       already exists) and register it in instances.db.
+#                       Aliases: create, deploy, clone
+#   update <name>       Update a single tenant instance from the main Splunk
+#                       install (backs up GUID, splunk.secret, certs & configs,
+#                       replaces binaries/libs/defaults, and restores them).
+#                       Aliases: sync, upgrade
+#   update-all          Update EVERY registered tenant instance from the main
+#                       Splunk install so security/CVE patches stay in sync.
+#                       Aliases: sync-all, upgrade-all
+#   deprovision <name>  Stop, back up configs, disable & remove systemd unit,
+#                       delete files, and unregister the tenant instance.
+#                       Aliases: delete, remove
+#   status              Show main Splunk + all registered instances, versions,
+#                       patch status (OK/OUTDATED), GUIDs, ports, and state.
+#                       Alias: list
+# ==============================================================================
+
+set -euo pipefail
+
+MLF_VERSION="1.1.0"
+
+# ------------------------------- Defaults -------------------------------------
+MLF_HOME="${MLF_HOME:-/opt/SplunkMLF}"
+SRC_DIR="/opt/splunk"
+INSTANCES_DIR=""
+BACKUP_BASE=""
+REGISTRY_FILE=""
+
+BASE_MGMT_PORT="18089"
+BASE_WEB_PORT="18000"
+BASE_APPSERVER_PORT="18065"
+BASE_KVSTORE_PORT="18191"
+
+DEFAULT_ENABLE_WEB="false"
+DEFAULT_DISABLE_KVSTORE="false"
+
+SYSTEMD_LIMIT_NOFILE="65536"
+SYSTEMD_LIMIT_NPROC="16384"
+SYSTEMD_CPU_QUOTA=""
+SYSTEMD_MEMORY_MAX=""
+
+# Load global config if present (without overriding explicit MLF_HOME env)
+_ENV_MLF_HOME="$MLF_HOME"
+if [[ -f "${MLF_HOME}/conf/mlf.conf" ]]; then
+  # shellcheck source=/dev/null
+  source "${MLF_HOME}/conf/mlf.conf"
+fi
+MLF_HOME="${_ENV_MLF_HOME}"
+INSTANCES_DIR="${INSTANCES_DIR:-${MLF_HOME}/instances}"
+BACKUP_BASE="${BACKUP_BASE:-${MLF_HOME}/backups}"
+REGISTRY_FILE="${REGISTRY_FILE:-${MLF_HOME}/conf/instances.db}"
+
+# ------------------------------- Logging --------------------------------------
+log()  { printf '[%s] [INFO]  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+warn() { printf '[%s] [WARN]  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2; }
+err()  { printf '[%s] [ERROR] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+# ------------------------------- Usage ----------------------------------------
+usage() {
+  cat <<'EOF'
+Splunk Multi Level Forwarder (Splunk MLF) — RHEL Multi-Tenant Splunk Manager
+
+Usage:
+  sudo splunkmlf <command> [arguments] [options]
+
+Commands:
+  provision <name> [opts]     Provision a new tenant HF instance and register it
+                              (if target already exists, safely updates it).
+                              Aliases: create, deploy, clone
+  update <name> [opts]        Update a registered tenant instance from main
+                              Splunk (backs up GUID & configs, replaces files,
+                              restores GUID & configs).
+                              Aliases: sync, upgrade
+  update-all [opts]           Update ALL registered tenant instances from main
+                              Splunk (use after patching main /opt/splunk).
+                              Aliases: sync-all, upgrade-all
+  deprovision <name> [opts]   Stop, back up configs, remove systemd unit, delete
+                              files, and unregister a tenant (requires --yes).
+                              Aliases: delete, remove
+  status                      List main Splunk and all registered tenants with
+                              version, patch status (OK/OUTDATED), GUID, ports,
+                              and systemd service state.
+                              Alias: list
+  config [opts]               View or update saved default paths (SRC_DIR,
+                              INSTANCES_DIR, BACKUP_BASE) in mlf.conf.
+  version                     Show Splunk MLF version.
+
+Provision / Update Options:
+  -s, --source DIR            Main Splunk directory (default: mlf.conf SRC_DIR
+                              or auto-detected, e.g. /mnt/opt/splunk)
+  -t, --target DIR            Override target directory
+                              (default: <INSTANCES_DIR>/<name>)
+      --server-name NAME      Splunk serverName (default: <host>-<name>)
+      --service-name NAME     RHEL systemd service name (default: <name>)
+  -u, --user USER             OS user owning Splunk (default: source dir owner)
+  -g, --group GROUP           OS group owning Splunk (default: source dir group)
+      --mlf-home DIR          Override Splunk MLF home (default: /opt/SplunkMLF)
+      --backup-dir DIR        Override backup base directory
+      --mgmt-port PORT        Management port (default: auto-allocated)
+      --web-port PORT         Web UI port (default: auto-allocated)
+      --appserver-port PORT   AppServer port (default: auto-allocated)
+      --kvstore-port PORT     KV Store port (default: auto-allocated)
+      --disable-kvstore       Disable KV Store on newly provisioned instance
+      --enable-web            Enable Splunk Web UI on newly provisioned instance
+      --cpu-quota PCT         systemd CPUQuota for this tenant (e.g., 400%)
+      --memory-max SIZE       systemd MemoryMax for this tenant (e.g., 8G)
+      --no-systemd            Skip creating/managing systemd unit file
+      --start                 Start instance after provision / update
+      --no-start              Do not start instance after provision / update
+      --dry-run               Preview actions without making changes
+
+Deprovision Options:
+      --yes                   Confirm deletion of the tenant instance
+      --no-backup             Skip backing up tenant configs before deletion
+
+Examples:
+  # 1. Provision a new tenant (creates <INSTANCES_DIR>/splunk_app1,
+  #    registers it in instances.db, and creates splunk_app1.service)
+  sudo splunkmlf provision splunk_app1
+
+  # 2. Provision a second tenant with CPU/memory caps
+  sudo splunkmlf provision splunk_app2 --cpu-quota 400% --memory-max 8G
+
+  # 3. Check patch status & details of all tenants
+  sudo splunkmlf status
+
+  # 4. After patching/upgrading main Splunk, update ALL tenants at once
+  sudo splunkmlf update-all
+
+  # 5. Deprovision a tenant cleanly (backs up configs first by default)
+  sudo splunkmlf deprovision splunk_app2 --yes
+
+  # 6. View or change saved main Splunk path (e.g., /mnt/opt/splunk)
+  sudo splunkmlf config --source /mnt/opt/splunk
+EOF
+}
+
+# ------------------------------- Helpers --------------------------------------
+normalize_path() {
+  local p="$1"
+  while [[ "$p" != "/" && "$p" == */ ]]; do
+    p="${p%/}"
+  done
+  printf '%s' "$p"
+}
+
+set_mlf_home() {
+  MLF_HOME="$(normalize_path "$1")"
+  INSTANCES_DIR="${MLF_HOME}/instances"
+  BACKUP_BASE="${MLF_HOME}/backups"
+  REGISTRY_FILE="${MLF_HOME}/conf/instances.db"
+}
+
+is_registered_tenant_dir() {
+  local cand="$1"
+  [[ "$cand" == "${INSTANCES_DIR}/"* ]] && return 0
+  if [[ -f "$REGISTRY_FILE" ]]; then
+    awk -F'|' -v c="$cand" '!/^[[:space:]]*#/ && NF >= 2 && $2 == c { found=1; exit } END { exit !found }' "$REGISTRY_FILE" && return 0
+  fi
+  return 1
+}
+
+# Auto-detect main Splunk path on RHEL (handles custom mounts like /mnt/opt/splunk)
+detect_main_splunk() {
+  local cand unit
+
+  # 1. Running splunkd processes
+  if command -v ps >/dev/null 2>&1; then
+    while IFS= read -r cand; do
+      [[ -n "$cand" ]] || continue
+      cand="$(normalize_path "$cand")"
+      is_registered_tenant_dir "$cand" && continue
+      if [[ -x "${cand}/bin/splunk" ]]; then
+        printf '%s' "$cand"
+        return 0
+      fi
+    done < <(ps -eo args= 2>/dev/null | awk '{for(i=1;i<=NF;i++){if($i ~ /\/bin\/splunkd$/){sub(/\/bin\/splunkd$/,"",$i); print $i; break}}}' | awk '!seen[$0]++')
+  fi
+
+  # 2. Existing systemd unit files (excluding Splunk MLF managed units)
+  for unit in /etc/systemd/system/Splunkd.service /etc/systemd/system/splunk.service /etc/systemd/system/*splunk*.service /usr/lib/systemd/system/*splunk*.service; do
+    [[ -f "$unit" ]] || continue
+    grep -q "Splunk Multi Level Forwarder" "$unit" 2>/dev/null && continue
+    cand="$(awk -F= '/^[[:space:]]*Environment=.*SPLUNK_HOME=/{sub(/.*SPLUNK_HOME=/,""); gsub(/"/,""); print $1; exit}' "$unit" 2>/dev/null || true)"
+    if [[ -z "$cand" ]]; then
+      cand="$(awk '/^[[:space:]]*ExecStart=/{sub(/^[[:space:]]*ExecStart=-?/,""); sub(/[[:space:]].*/,""); sub(/\/bin\/splunk$/,""); print; exit}' "$unit" 2>/dev/null || true)"
+    fi
+    if [[ -n "$cand" ]]; then
+      cand="$(normalize_path "$cand")"
+      if ! is_registered_tenant_dir "$cand" && [[ -x "${cand}/bin/splunk" ]]; then
+        printf '%s' "$cand"
+        return 0
+      fi
+    fi
+  done
+
+  # 3. Legacy SysV init script
+  if [[ -f /etc/init.d/splunk ]]; then
+    cand="$(awk -F'"' '/\/bin\/splunk/{for(i=1;i<=NF;i++){if($i ~ /\/bin\/splunk/){sub(/\/bin\/splunk.*/,"",$i); print $i; exit}}}' /etc/init.d/splunk 2>/dev/null || true)"
+    if [[ -n "$cand" ]]; then
+      cand="$(normalize_path "$cand")"
+      if ! is_registered_tenant_dir "$cand" && [[ -x "${cand}/bin/splunk" ]]; then
+        printf '%s' "$cand"
+        return 0
+      fi
+    fi
+  fi
+
+  # 4. SPLUNK_HOME env var
+  if [[ -n "${SPLUNK_HOME:-}" ]]; then
+    cand="$(normalize_path "$SPLUNK_HOME")"
+    if ! is_registered_tenant_dir "$cand" && [[ -x "${cand}/bin/splunk" ]]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  fi
+
+  # 5. Common RHEL paths
+  for cand in /opt/splunk /mnt/opt/splunk /mnt/splunk /data/splunk /app/splunk /usr/local/splunk; do
+    if ! is_registered_tenant_dir "$cand" && [[ -x "${cand}/bin/splunk" ]]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+# Resolve effective main Splunk directory (explicit > registry > mlf.conf > auto-detect)
+resolve_source_dir() {
+  local explicit="$1" reg_src="$2"
+  local chosen="${explicit:-${reg_src:-${SRC_DIR}}}"
+  chosen="$(normalize_path "$chosen")"
+
+  if [[ -x "${chosen}/bin/splunk" ]]; then
+    printf '%s' "$chosen"
+    return 0
+  fi
+
+  # Only auto-detect if user did not pass an explicit -s/--source
+  if [[ -z "$explicit" ]]; then
+    local detected
+    if detected="$(detect_main_splunk)"; then
+      warn "Configured SRC_DIR ('$chosen') not found; auto-detected main Splunk at '$detected'. Save permanently with: sudo splunkmlf config --source $detected"
+      printf '%s' "$detected"
+      return 0
+    fi
+  fi
+
+  printf '%s' "$chosen"
+}
+
+validate_instance_name() {
+  local name="$1"
+  if [[ -z "$name" ]] || ! [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    die "Invalid instance name '$name'. Use letters, digits, underscores, dots, or hyphens (e.g., splunk_app1)."
+  fi
+}
+
+validate_port() {
+  local label="$1" port="$2"
+  if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+    die "Invalid $label port: '$port' (must be 1-65535)"
+  fi
+}
+
+# ------------------------------- Registry DB ----------------------------------
+# Format: name|target_dir|service_name|source_dir|os_user|os_group|updated_at
+ensure_registry() {
+  mkdir -p "$(dirname "$REGISTRY_FILE")"
+  if [[ ! -f "$REGISTRY_FILE" ]]; then
+    cat > "$REGISTRY_FILE" <<'EOF'
+# Splunk MLF Instance Registry (managed automatically — do not edit manually)
+# name|target_dir|service_name|source_dir|os_user|os_group|updated_at
+EOF
+  fi
+}
+
+# Returns matching registry line for <name>, or empty if not found.
+registry_get() {
+  local name="$1"
+  [[ -f "$REGISTRY_FILE" ]] || return 0
+  awk -F'|' -v n="$name" '!/^[[:space:]]*#/ && NF >= 6 && $1 == n { print; exit }' "$REGISTRY_FILE"
+}
+
+registry_upsert() {
+  local name="$1" dst="$2" svc="$3" src="$4" user="$5" group="$6"
+  local ts tmp_file
+  ts="$(date '+%Y-%m-%dT%H:%M:%S')"
+  ensure_registry
+  tmp_file="$(mktemp "${REGISTRY_FILE}.tmp.XXXXXX")"
+
+  awk -F'|' -v n="$name" '
+    /^[[:space:]]*#/ || NF == 0 { print; next }
+    $1 != n { print }
+  ' "$REGISTRY_FILE" > "$tmp_file"
+  printf '%s|%s|%s|%s|%s|%s|%s\n' "$name" "$dst" "$svc" "$src" "$user" "$group" "$ts" >> "$tmp_file"
+  mv -f "$tmp_file" "$REGISTRY_FILE"
+}
+
+registry_remove() {
+  local name="$1"
+  [[ -f "$REGISTRY_FILE" ]] || return 0
+  local tmp_file
+  tmp_file="$(mktemp "${REGISTRY_FILE}.tmp.XXXXXX")"
+  awk -F'|' -v n="$name" '
+    /^[[:space:]]*#/ || NF == 0 { print; next }
+    $1 != n { print }
+  ' "$REGISTRY_FILE" > "$tmp_file"
+  mv -f "$tmp_file" "$REGISTRY_FILE"
+}
+
+# Lists all known instance names (registry entries + any unregistered dirs in INSTANCES_DIR)
+list_all_instance_names() {
+  local names=""
+  local line inst_dir bname
+
+  if [[ -f "$REGISTRY_FILE" ]]; then
+    while IFS='|' read -r bname _rest; do
+      [[ -z "$bname" || "$bname" == \#* ]] && continue
+      names="${names}${bname}"$'\n'
+    done < "$REGISTRY_FILE"
+  fi
+
+  if [[ -d "$INSTANCES_DIR" ]]; then
+    for inst_dir in "$INSTANCES_DIR"/*; do
+      [[ -d "$inst_dir" ]] || continue
+      if [[ -d "$inst_dir/etc" || -x "$inst_dir/bin/splunk" ]]; then
+        bname="$(basename "$inst_dir")"
+        names="${names}${bname}"$'\n'
+      fi
+    done
+  fi
+
+  printf '%s' "$names" | awk 'NF && !seen[$0]++'
+}
+
+# ------------------------------- INI / KV Helpers -----------------------------
+set_ini_value() {
+  local file="$1" stanza="$2" key="$3" val="$4"
+  local tmp_file
+  mkdir -p "$(dirname "$file")"
+  [[ -f "$file" ]] || : > "$file"
+  tmp_file="$(mktemp "${file}.tmp.XXXXXX")"
+
+  awk -v stanza="$stanza" -v key="$key" -v val="$val" '
+    BEGIN { in_stanza = 0; stanza_found = 0; key_written = 0 }
+    /^[[:space:]]*\[.*\][[:space:]]*$/ {
+      if (in_stanza && !key_written) {
+        print key " = " val
+        key_written = 1
+      }
+      trimmed = $0
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", trimmed)
+      if (trimmed == "[" stanza "]") {
+        in_stanza = 1
+        stanza_found = 1
+      } else {
+        in_stanza = 0
+      }
+      print $0
+      next
+    }
+    {
+      if (in_stanza && $0 !~ /^[[:space:]]*#/ && $0 ~ "^[[:space:]]*" key "[[:space:]]*=") {
+        if (!key_written) {
+          print key " = " val
+          key_written = 1
+        }
+        next
+      }
+      print $0
+    }
+    END {
+      if (in_stanza && !key_written) {
+        print key " = " val
+      } else if (!stanza_found) {
+        if (NR > 0) print ""
+        print "[" stanza "]"
+        print key " = " val
+      }
+    }
+  ' "$file" > "$tmp_file"
+
+  mv -f "$tmp_file" "$file"
+}
+
+set_kv_value() {
+  local file="$1" key="$2" val="$3"
+  local tmp_file
+  mkdir -p "$(dirname "$file")"
+  [[ -f "$file" ]] || : > "$file"
+  tmp_file="$(mktemp "${file}.tmp.XXXXXX")"
+
+  awk -v key="$key" -v val="$val" '
+    BEGIN { written = 0 }
+    {
+      if ($0 !~ /^[[:space:]]*#/ && $0 ~ "^[[:space:]]*" key "[[:space:]]*=") {
+        if (!written) {
+          print key "=" val
+          written = 1
+        }
+        next
+      }
+      print $0
+    }
+    END {
+      if (!written) print key "=" val
+    }
+  ' "$file" > "$tmp_file"
+
+  mv -f "$tmp_file" "$file"
+}
+
+get_ini_value() {
+  local file="$1" stanza="$2" key="$3"
+  [[ -f "$file" ]] || return 0
+  awk -v stanza="$stanza" -v key="$key" '
+    /^[[:space:]]*\[.*\][[:space:]]*$/ {
+      trimmed = $0
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", trimmed)
+      in_stanza = (trimmed == "[" stanza "]")
+      next
+    }
+    in_stanza && $0 !~ /^[[:space:]]*#/ && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+      sub(/^[^=]*=[[:space:]]*/, "", $0)
+      gsub(/[[:space:]]+$/, "", $0)
+      print $0
+      exit
+    }
+  ' "$file"
+}
+
+get_splunk_version() {
+  local dir="$1"
+  if [[ -f "$dir/etc/splunk.version" ]]; then
+    awk -F= '/^VERSION=/{print $2; exit}' "$dir/etc/splunk.version"
+  else
+    printf 'unknown'
+  fi
+}
+
+get_splunk_guid() {
+  local dir="$1"
+  if [[ -f "$dir/etc/instance.cfg" ]]; then
+    awk -F= '/^[[:space:]]*guid[[:space:]]*=/{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit}' "$dir/etc/instance.cfg"
+  else
+    printf 'none'
+  fi
+}
+
+# Collect ports already reserved by any registered/managed instance or listening live
+collect_used_ports() {
+  local ports=""
+  local name reg_line inst_dir p
+
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    reg_line="$(registry_get "$name")"
+    if [[ -n "$reg_line" ]]; then
+      inst_dir="$(printf '%s' "$reg_line" | awk -F'|' '{print $2}')"
+    else
+      inst_dir="${INSTANCES_DIR}/${name}"
+    fi
+    [[ -d "$inst_dir" ]] || continue
+    p="$(get_ini_value "$inst_dir/etc/system/local/web.conf" "settings" "mgmtHostPort" | awk -F: '{print $NF}')"
+    [[ -n "$p" ]] && ports="${ports} ${p}"
+    p="$(get_ini_value "$inst_dir/etc/system/local/web.conf" "settings" "httpport")"
+    [[ -n "$p" ]] && ports="${ports} ${p}"
+    p="$(get_ini_value "$inst_dir/etc/system/local/web.conf" "settings" "appServerPorts")"
+    [[ -n "$p" ]] && ports="${ports} ${p}"
+    p="$(get_ini_value "$inst_dir/etc/system/local/server.conf" "kvstore" "port")"
+    [[ -n "$p" ]] && ports="${ports} ${p}"
+  done <<< "$(list_all_instance_names)"
+
+  if command -v ss >/dev/null 2>&1; then
+    local live_ports
+    live_ports="$(ss -Htln 2>/dev/null | awk '{print $4}' | awk -F: '{print $NF}' | grep -E '^[0-9]+$' | sort -u | tr '\n' ' ' || true)"
+    ports="${ports} ${live_ports}"
+  fi
+
+  printf '%s' "$ports"
+}
+
+pick_free_port() {
+  local start_port="$1" used_list="$2"
+  local candidate="$start_port"
+  while (( candidate < 65535 )); do
+    case " ${used_list} " in
+      *" ${candidate} "*) candidate=$((candidate + 1)) ;;
+      *) printf '%s' "$candidate"; return 0 ;;
+    esac
+  done
+  die "Could not find a free port starting from $start_port"
+}
+
+# ------------------------------- Process Control ------------------------------
+run_as_user() {
+  local user="$1" cmd="$2"
+  if [[ "$(id -un)" == "$user" ]]; then
+    bash -c "$cmd"
+  else
+    su -s /bin/bash "$user" -c "$cmd"
+  fi
+}
+
+find_target_pids() {
+  local dst="$1"
+  pgrep -f -- "^${dst}/bin/|${dst}/bin/splunkd|${dst}/bin/mongod" 2>/dev/null || true
+}
+
+is_instance_running() {
+  local dst="$1" svc="$2" manage_systemd="$3"
+  if [[ "$manage_systemd" == "true" ]] && command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet "${svc}.service" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  if [[ -n "$(find_target_pids "$dst")" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+stop_instance() {
+  local dst="$1" svc="$2" user="$3" manage_systemd="$4"
+  log "Stopping instance '${svc}' at ${dst}..."
+  if [[ "$manage_systemd" == "true" ]] && command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet "${svc}.service" 2>/dev/null; then
+      systemctl stop "${svc}.service" || true
+    fi
+  fi
+
+  if [[ -n "$(find_target_pids "$dst")" ]] && [[ -x "$dst/bin/splunk" ]]; then
+    run_as_user "$user" "SPLUNK_HOME=\"$dst\" \"$dst/bin/splunk\" stop" || true
+  fi
+
+  local waited=0
+  while [[ -n "$(find_target_pids "$dst")" ]] && (( waited < 60 )); do
+    sleep 1
+    waited=$((waited + 1))
+  done
+
+  local remaining
+  remaining="$(find_target_pids "$dst")"
+  if [[ -n "$remaining" ]]; then
+    die "Processes under $dst are still running (PIDs: $(echo "$remaining" | tr '\n' ' ')). Stop them manually and re-run."
+  fi
+  log "Instance stopped cleanly."
+}
+
+start_instance() {
+  local dst="$1" svc="$2" user="$3" manage_systemd="$4"
+  log "Starting instance '${svc}'..."
+  if [[ "$manage_systemd" == "true" ]] && command -v systemctl >/dev/null 2>&1 && [[ -f "/etc/systemd/system/${svc}.service" ]]; then
+    systemctl start "${svc}.service"
+  else
+    run_as_user "$user" "SPLUNK_HOME=\"$dst\" \"$dst/bin/splunk\" start --accept-license --answer-yes --no-prompt"
+  fi
+  log "Instance '${svc}' started. GUID: $(get_splunk_guid "$dst")"
+}
+
+# ------------------------------- Backup / Restore -----------------------------
+TARGET_ONLY_APPS=()
+LAST_BACKUP_PATH=""
+
+backup_instance_state() {
+  local src="$1" dst="$2" inst_name="$3" backup_base="$4"
+  local ts backup_path src_ver dst_ver dst_guid rel_file rel_dir app_path app_name
+
+  TARGET_ONLY_APPS=()
+  ts="$(date '+%Y%m%d-%H%M%S')"
+  backup_path="${backup_base}/${inst_name}-${ts}"
+  LAST_BACKUP_PATH="$backup_path"
+
+  src_ver="$( [[ -n "$src" ]] && get_splunk_version "$src" || echo 'n/a' )"
+  dst_ver="$(get_splunk_version "$dst")"
+  dst_guid="$(get_splunk_guid "$dst")"
+
+  log "Backing up tenant GUID & configs to: $backup_path"
+  mkdir -p "$backup_path/etc" "$backup_path/app_locals" "$backup_path/target_only_apps"
+
+  {
+    echo "timestamp=$ts"
+    echo "instance_name=$inst_name"
+    echo "source_dir=$src"
+    echo "source_version=$src_ver"
+    echo "target_dir=$dst"
+    echo "target_version_before=$dst_ver"
+    echo "target_guid=$dst_guid"
+  } > "$backup_path/backup_manifest.txt"
+
+  for rel_file in "etc/instance.cfg" "etc/splunk-launch.conf" "etc/passwd"; do
+    if [[ -f "$dst/$rel_file" ]]; then
+      cp -a "$dst/$rel_file" "$backup_path/$rel_file"
+      log "  Backed up $rel_file"
+    fi
+  done
+
+  if [[ -d "$dst/etc/auth" ]]; then
+    rsync -a "$dst/etc/auth/" "$backup_path/etc/auth/"
+    log "  Backed up etc/auth/"
+  fi
+
+  for rel_dir in "etc/system/local" "etc/users" "etc/licenses" "etc/disabled-apps"; do
+    if [[ -d "$dst/$rel_dir" ]]; then
+      mkdir -p "$backup_path/$rel_dir"
+      rsync -a "$dst/$rel_dir/" "$backup_path/$rel_dir/"
+      log "  Backed up $rel_dir/"
+    fi
+  done
+
+  if [[ -d "$dst/etc/apps" ]]; then
+    for app_path in "$dst"/etc/apps/*; do
+      [[ -d "$app_path" ]] || continue
+      app_name="$(basename "$app_path")"
+      if [[ -n "$src" && ! -d "$src/etc/apps/$app_name" ]]; then
+        TARGET_ONLY_APPS+=("$app_name")
+        rsync -a "$app_path/" "$backup_path/target_only_apps/$app_name/"
+        log "  Backed up tenant-only app: etc/apps/$app_name/"
+      else
+        if [[ -d "$app_path/local" ]]; then
+          mkdir -p "$backup_path/app_locals/$app_name/local"
+          rsync -a "$app_path/local/" "$backup_path/app_locals/$app_name/local/"
+          log "  Backed up app local config: etc/apps/$app_name/local/"
+        fi
+        if [[ -f "$app_path/metadata/local.meta" ]]; then
+          mkdir -p "$backup_path/app_locals/$app_name/metadata"
+          cp -a "$app_path/metadata/local.meta" "$backup_path/app_locals/$app_name/metadata/local.meta"
+          log "  Backed up app metadata: etc/apps/$app_name/metadata/local.meta"
+        fi
+      fi
+    done
+  fi
+}
+
+restore_instance_state() {
+  local dst="$1" backup_path="$2"
+  local rel_file secret_file rel_dir app_bak app_name
+
+  log "Restoring backed-up GUID, secrets/certs, and configs into $dst..."
+
+  for rel_file in "etc/instance.cfg" "etc/splunk-launch.conf" "etc/passwd"; do
+    if [[ -f "$backup_path/$rel_file" ]]; then
+      cp -a "$backup_path/$rel_file" "$dst/$rel_file"
+    fi
+  done
+
+  # Always restore instance splunk.secret & server.pem; preserve custom certs while
+  # allowing upgraded Splunk default CA bundles (e.g., appsCA.pem) to update
+  if [[ -d "$backup_path/etc/auth" ]]; then
+    mkdir -p "$dst/etc/auth"
+    for secret_file in "splunk.secret" "server.pem"; do
+      if [[ -f "$backup_path/etc/auth/$secret_file" ]]; then
+        cp -a "$backup_path/etc/auth/$secret_file" "$dst/etc/auth/$secret_file"
+      fi
+    done
+    rsync -a --ignore-existing "$backup_path/etc/auth/" "$dst/etc/auth/"
+  fi
+
+  for rel_dir in "etc/system/local" "etc/users" "etc/licenses" "etc/disabled-apps"; do
+    if [[ -d "$backup_path/$rel_dir" ]]; then
+      mkdir -p "$dst/$rel_dir"
+      rsync -a --delete "$backup_path/$rel_dir/" "$dst/$rel_dir/"
+    fi
+  done
+
+  if [[ -d "$backup_path/app_locals" ]]; then
+    for app_bak in "$backup_path"/app_locals/*; do
+      [[ -d "$app_bak" ]] || continue
+      app_name="$(basename "$app_bak")"
+      if [[ -d "$app_bak/local" ]]; then
+        mkdir -p "$dst/etc/apps/$app_name/local"
+        rsync -a --delete "$app_bak/local/" "$dst/etc/apps/$app_name/local/"
+      fi
+      if [[ -f "$app_bak/metadata/local.meta" ]]; then
+        mkdir -p "$dst/etc/apps/$app_name/metadata"
+        cp -a "$app_bak/metadata/local.meta" "$dst/etc/apps/$app_name/metadata/local.meta"
+      fi
+    done
+  fi
+
+  if [[ -d "$backup_path/target_only_apps" ]]; then
+    for app_bak in "$backup_path"/target_only_apps/*; do
+      [[ -d "$app_bak" ]] || continue
+      app_name="$(basename "$app_bak")"
+      mkdir -p "$dst/etc/apps/$app_name"
+      rsync -a "$app_bak/" "$dst/etc/apps/$app_name/"
+    done
+  fi
+
+  # Safety check: ensure SPLUNK_HOME points to dst
+  set_kv_value "$dst/etc/splunk-launch.conf" "SPLUNK_HOME" "$dst"
+
+  # Clear stale PID/lock files
+  if [[ -d "$dst/var/run/splunk" ]]; then
+    rm -f "$dst"/var/run/splunk/*.pid "$dst"/var/run/splunk/*.lock 2>/dev/null || true
+  fi
+}
+
+write_systemd_unit() {
+  local svc="$1" dst="$2" user="$3" group="$4" cpu_quota="$5" mem_max="$6"
+  local unit_file="/etc/systemd/system/${svc}.service"
+
+  if [[ -f "$unit_file" ]]; then
+    log "Systemd unit already exists ($unit_file); leaving untouched."
+    return 0
+  fi
+
+  log "Creating RHEL systemd unit: $unit_file"
+  {
+    cat <<EOF
+[Unit]
+Description=Splunk Multi Level Forwarder (Splunk MLF) — ${svc} (${dst})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+RemainAfterExit=no
+User=${user}
+Group=${group}
+Environment=SPLUNK_HOME=${dst}
+PIDFile=${dst}/var/run/splunk/splunkd.pid
+ExecStart=${dst}/bin/splunk start --accept-license --answer-yes --no-prompt
+ExecStop=${dst}/bin/splunk stop
+ExecReload=${dst}/bin/splunk restart
+TimeoutStartSec=300
+TimeoutStopSec=300
+LimitNOFILE=${SYSTEMD_LIMIT_NOFILE}
+LimitNPROC=${SYSTEMD_LIMIT_NPROC}
+LimitDATA=infinity
+LimitFSIZE=infinity
+TasksMax=infinity
+KillMode=mixed
+Restart=on-failure
+RestartSec=10
+EOF
+    [[ -n "$cpu_quota" ]] && printf 'CPUQuota=%s\n' "$cpu_quota"
+    [[ -n "$mem_max" ]]   && printf 'MemoryMax=%s\n' "$mem_max"
+    cat <<EOF
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  } > "$unit_file"
+
+  chmod 0644 "$unit_file"
+  systemctl daemon-reload
+  log "Systemd unit created. Enable at boot: sudo systemctl enable ${svc}.service"
+}
+
+# ==============================================================================
+# COMMAND: provision / update (initial clone OR upgrade/re-sync)
+# ==============================================================================
+cmd_provision_or_update() {
+  local require_existing="$1"  # "true" for update, "false" for provision
+  shift
+
+  local inst_name=""
+  local src_dir=""
+  local dst_dir=""
+  local server_name=""
+  local service_name=""
+  local splunk_user=""
+  local splunk_group=""
+  local backup_base=""
+  local mgmt_port=""
+  local web_port=""
+  local appserver_port=""
+  local kvstore_port=""
+  local disable_kvstore="$DEFAULT_DISABLE_KVSTORE"
+  local enable_web="$DEFAULT_ENABLE_WEB"
+  local cpu_quota="$SYSTEMD_CPU_QUOTA"
+  local mem_max="$SYSTEMD_MEMORY_MAX"
+  local manage_systemd="true"
+  local start_mode="auto"
+  local dry_run="false"
+
+  if [[ $# -gt 0 && "$1" != -* ]]; then
+    inst_name="$1"
+    shift
+  fi
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -s|--source)          src_dir="${2:-}"; shift 2 ;;
+      -t|--target)          dst_dir="${2:-}"; shift 2 ;;
+      -n|--name)            inst_name="${2:-}"; shift 2 ;;
+      --server-name)        server_name="${2:-}"; shift 2 ;;
+      --service-name)       service_name="${2:-}"; shift 2 ;;
+      -u|--user)            splunk_user="${2:-}"; shift 2 ;;
+      -g|--group)           splunk_group="${2:-}"; shift 2 ;;
+      --mlf-home)           set_mlf_home "${2:-}"; shift 2 ;;
+      --backup-dir)         backup_base="${2:-}"; shift 2 ;;
+      --mgmt-port)          mgmt_port="${2:-}"; shift 2 ;;
+      --web-port)           web_port="${2:-}"; shift 2 ;;
+      --appserver-port)     appserver_port="${2:-}"; shift 2 ;;
+      --kvstore-port)       kvstore_port="${2:-}"; shift 2 ;;
+      --disable-kvstore)    disable_kvstore="true"; shift ;;
+      --enable-web)         enable_web="true"; shift ;;
+      --cpu-quota)          cpu_quota="${2:-}"; shift 2 ;;
+      --memory-max)         mem_max="${2:-}"; shift 2 ;;
+      --no-systemd)         manage_systemd="false"; shift ;;
+      --start)              start_mode="always"; shift ;;
+      --no-start)           start_mode="never"; shift ;;
+      --dry-run)            dry_run="true"; shift ;;
+      -h|--help)            usage; exit 0 ;;
+      *)                    die "Unknown option: $1 (use --help)" ;;
+    esac
+  done
+
+  if [[ -z "$inst_name" && -n "$dst_dir" ]]; then
+    inst_name="$(basename "$(normalize_path "$dst_dir")")"
+  fi
+  [[ -n "$inst_name" ]] || die "Missing instance name. Example: sudo splunkmlf provision splunk_app1"
+  validate_instance_name "$inst_name"
+
+  command -v rsync >/dev/null 2>&1 || die "rsync is required. On RHEL install it with: sudo dnf install -y rsync"
+  command -v awk >/dev/null 2>&1   || die "awk is required."
+
+  # Pull remembered settings from instances.db if this instance was provisioned previously
+  local reg_line reg_dst="" reg_svc="" reg_src="" reg_user="" reg_group=""
+  reg_line="$(registry_get "$inst_name")"
+  if [[ -n "$reg_line" ]]; then
+    IFS='|' read -r _ reg_dst reg_svc reg_src reg_user reg_group _ <<< "$reg_line"
+  fi
+
+  src_dir="$(resolve_source_dir "$src_dir" "$reg_src")"
+  dst_dir="$(normalize_path "${dst_dir:-${reg_dst:-${INSTANCES_DIR}/${inst_name}}}")"
+  service_name="${service_name:-${reg_svc:-${inst_name}}}"
+  server_name="${server_name:-$(hostname -s)-${inst_name}}"
+  backup_base="${backup_base:-${BACKUP_BASE}}"
+
+  [[ -d "$src_dir" ]] || die "Source Splunk directory does not exist: $src_dir (pass -s /path/to/splunk or run: sudo splunkmlf config --source /path/to/splunk)"
+  [[ -x "$src_dir/bin/splunk" ]] || die "Source is not a valid Splunk installation (missing $src_dir/bin/splunk)"
+
+  case "$dst_dir" in
+    ""|"/"|"/opt"|"/etc"|"/var"|"/usr"|"/home"|"/root"|"/tmp"|"/bin"|"/sbin"|"$MLF_HOME"|"$INSTANCES_DIR")
+      die "Refusing to use unsafe target directory: '$dst_dir'"
+      ;;
+  esac
+  if [[ "$src_dir" == "$dst_dir" || "$dst_dir" == "$src_dir/"* || "$src_dir" == "$dst_dir/"* ]]; then
+    die "Source ($src_dir) and target ($dst_dir) must be distinct and non-nested."
+  fi
+
+  if [[ -z "$splunk_user" ]]; then
+    splunk_user="${reg_user:-$(stat -c '%U' "$src_dir" 2>/dev/null || echo 'splunk')}"
+  fi
+  if [[ -z "$splunk_group" ]]; then
+    splunk_group="${reg_group:-$(stat -c '%G' "$src_dir" 2>/dev/null || echo "$splunk_user")}"
+  fi
+  id "$splunk_user" >/dev/null 2>&1 || die "OS user '$splunk_user' does not exist."
+
+  if [[ "$dry_run" != "true" ]] && [[ "$(id -u)" -ne 0 ]]; then
+    if [[ "$manage_systemd" == "true" ]]; then
+      die "Please run as root (sudo) to manage ownership, SELinux contexts, and systemd units (or pass --no-systemd for local testing)."
+    else
+      warn "Running as non-root user ($(id -un)); chown/SELinux steps will be skipped."
+    fi
+  fi
+
+  local existing_target="false"
+  if [[ -d "$dst_dir" ]] && [[ -n "$(ls -A "$dst_dir" 2>/dev/null)" ]]; then
+    if [[ ! -d "$dst_dir/etc" ]] && [[ ! -x "$dst_dir/bin/splunk" ]]; then
+      die "Target directory '$dst_dir' is not empty and does not look like a Splunk installation. Aborting."
+    fi
+    existing_target="true"
+  elif [[ "$require_existing" == "true" ]]; then
+    die "Instance '$inst_name' does not exist at '$dst_dir'. Use 'splunkmlf provision $inst_name' to create it first."
+  fi
+
+  # Auto-allocate collision-free ports on initial provision
+  if [[ "$existing_target" == "false" ]]; then
+    local used_ports
+    used_ports="$(collect_used_ports)"
+    [[ -n "$mgmt_port" ]]      || mgmt_port="$(pick_free_port "$BASE_MGMT_PORT" "$used_ports")"
+    used_ports="${used_ports} ${mgmt_port}"
+    [[ -n "$web_port" ]]       || web_port="$(pick_free_port "$BASE_WEB_PORT" "$used_ports")"
+    used_ports="${used_ports} ${web_port}"
+    [[ -n "$appserver_port" ]] || appserver_port="$(pick_free_port "$BASE_APPSERVER_PORT" "$used_ports")"
+    used_ports="${used_ports} ${appserver_port}"
+    [[ -n "$kvstore_port" ]]   || kvstore_port="$(pick_free_port "$BASE_KVSTORE_PORT" "$used_ports")"
+
+    validate_port "management" "$mgmt_port"
+    validate_port "web"        "$web_port"
+    validate_port "appserver"  "$appserver_port"
+    validate_port "kvstore"    "$kvstore_port"
+    if [[ "$mgmt_port" == "$web_port" || "$mgmt_port" == "$appserver_port" || "$mgmt_port" == "$kvstore_port" || \
+          "$web_port" == "$appserver_port" || "$web_port" == "$kvstore_port" || "$appserver_port" == "$kvstore_port" ]]; then
+      die "Management, web, appserver, and kvstore ports must all be distinct."
+    fi
+  fi
+
+  local src_ver dst_ver dst_guid
+  src_ver="$(get_splunk_version "$src_dir")"
+  dst_ver="none"
+  dst_guid="none"
+  if [[ "$existing_target" == "true" ]]; then
+    dst_ver="$(get_splunk_version "$dst_dir")"
+    dst_guid="$(get_splunk_guid "$dst_dir")"
+  fi
+
+  log "============================================================"
+  log "Splunk Multi Level Forwarder (Splunk MLF v${MLF_VERSION})"
+  log "============================================================"
+  log "Tenant Instance : $inst_name"
+  log "Mode            : $( [[ "$existing_target" == "true" ]] && echo "UPDATE / PATCH (backup & restore GUID + configs)" || echo "PROVISION (new tenant instance)" )"
+  log "Source (Main)   : $src_dir (Splunk $src_ver)"
+  log "Target (Tenant) : $dst_dir (Splunk $dst_ver, GUID: $dst_guid)"
+  log "Systemd Service : $( [[ "$manage_systemd" == "true" ]] && echo "${service_name}.service" || echo "disabled (--no-systemd)" )"
+  log "Registry        : $REGISTRY_FILE"
+  log "OS Owner        : ${splunk_user}:${splunk_group}"
+  if [[ "$existing_target" == "false" ]]; then
+    log "Splunk Name     : $server_name"
+    log "Assigned Ports  : mgmt=$mgmt_port, web=$web_port (enabled=$enable_web), appserver=$appserver_port, kvstore=$kvstore_port (disabled=$disable_kvstore)"
+  else
+    log "Backup Base     : $backup_base"
+  fi
+  log "Dry Run         : $dry_run"
+  log "============================================================"
+
+  if [[ "$dry_run" == "true" ]]; then
+    if [[ "$existing_target" == "true" ]]; then
+      log "[DRY-RUN] Would stop ${service_name}.service (if running), back up GUID & configs to ${backup_base}/${inst_name}-<timestamp>/, replace binaries/libs/defaults from $src_dir, restore GUID & configs, update registry, fix ownership/SELinux, and restart if previously running."
+    else
+      log "[DRY-RUN] Would clone $src_dir -> $dst_dir (excluding runtime var/ and source GUID), configure ports & serverName, register in $REGISTRY_FILE, create /etc/systemd/system/${service_name}.service, and fix ownership/SELinux."
+    fi
+    return 0
+  fi
+
+  local was_running="false"
+
+  if [[ "$existing_target" == "true" ]]; then
+    # ---------------- UPDATE / PATCH EXISTING TENANT ----------------
+    if is_instance_running "$dst_dir" "$service_name" "$manage_systemd"; then
+      was_running="true"
+      stop_instance "$dst_dir" "$service_name" "$splunk_user" "$manage_systemd"
+    else
+      log "Tenant instance '$inst_name' is currently stopped."
+    fi
+
+    backup_instance_state "$src_dir" "$dst_dir" "$inst_name" "$backup_base"
+
+    local rsync_opts=(
+      -aH --delete
+      --exclude='/var/'
+      --exclude='/etc/instance.cfg'
+      --exclude='/etc/splunk-launch.conf'
+      --exclude='/etc/passwd'
+      --exclude='/etc/system/local/'
+      --exclude='/etc/users/'
+      --exclude='/etc/licenses/'
+      --exclude='/etc/disabled-apps/'
+      --exclude='/etc/apps/*/local/'
+      --exclude='/etc/apps/*/metadata/local.meta'
+    )
+    if (( ${#TARGET_ONLY_APPS[@]} > 0 )); then
+      local app_ex
+      for app_ex in "${TARGET_ONLY_APPS[@]}"; do
+        rsync_opts+=( "--exclude=/etc/apps/${app_ex}/" )
+      done
+    fi
+
+    log "Replacing Splunk binaries, libraries, and defaults from $src_dir -> $dst_dir..."
+    rsync "${rsync_opts[@]}" "$src_dir/" "$dst_dir/"
+
+    restore_instance_state "$dst_dir" "$LAST_BACKUP_PATH"
+    log "Restore complete. Backup preserved at: $LAST_BACKUP_PATH"
+  else
+    # ---------------- PROVISION NEW TENANT ----------------
+    log "Creating tenant directory: $dst_dir"
+    mkdir -p "$dst_dir"
+
+    log "Cloning Splunk from $src_dir -> $dst_dir (excluding source runtime var/ and source GUID)..."
+    rsync -aH \
+      --exclude='/etc/instance.cfg' \
+      --exclude='/var/run/*' \
+      --exclude='/var/log/*' \
+      --exclude='/var/lib/splunk/*' \
+      --exclude='/var/spool/*' \
+      "$src_dir/" "$dst_dir/"
+
+    mkdir -p \
+      "$dst_dir/var/run/splunk" \
+      "$dst_dir/var/log/splunk" \
+      "$dst_dir/var/lib/splunk" \
+      "$dst_dir/var/spool/splunk"
+
+    rm -f "$dst_dir/etc/instance.cfg"
+
+    log "Configuring tenant identity and ports for '$inst_name'..."
+    local launch_conf="$dst_dir/etc/splunk-launch.conf"
+    set_kv_value "$launch_conf" "SPLUNK_HOME" "$dst_dir"
+    set_kv_value "$launch_conf" "SPLUNK_SERVER_NAME" "$service_name"
+    set_kv_value "$launch_conf" "SPLUNK_OS_USER" "$splunk_user"
+    if grep -Eq '^[[:space:]]*SPLUNK_DB[[:space:]]*=' "$launch_conf" 2>/dev/null; then
+      set_kv_value "$launch_conf" "SPLUNK_DB" "$dst_dir/var/lib/splunk"
+    fi
+
+    local server_conf="$dst_dir/etc/system/local/server.conf"
+    set_ini_value "$server_conf" "general" "serverName" "$server_name"
+    if [[ "$disable_kvstore" == "true" ]]; then
+      set_ini_value "$server_conf" "kvstore" "disabled" "true"
+    else
+      set_ini_value "$server_conf" "kvstore" "port" "$kvstore_port"
+    fi
+
+    local web_conf="$dst_dir/etc/system/local/web.conf"
+    set_ini_value "$web_conf" "settings" "mgmtHostPort" "127.0.0.1:${mgmt_port}"
+    set_ini_value "$web_conf" "settings" "httpport" "$web_port"
+    set_ini_value "$web_conf" "settings" "appServerPorts" "$appserver_port"
+    if [[ "$enable_web" == "true" ]]; then
+      set_ini_value "$web_conf" "settings" "startwebserver" "1"
+    else
+      set_ini_value "$web_conf" "settings" "startwebserver" "0"
+    fi
+
+    local conflict_inputs
+    conflict_inputs="$(grep -rnE '^[[:space:]]*\[(splunktcp|splunktcp-ssl|tcp|tcp-ssl|udp|http|monitor)://' \
+      "$dst_dir/etc/system/local/inputs.conf" "$dst_dir"/etc/apps/*/local/inputs.conf 2>/dev/null || true)"
+    if [[ -n "$conflict_inputs" ]]; then
+      warn "Detected input stanzas copied from main Splunk that may collide or duplicate ingestion:"
+      while IFS= read -r line; do
+        warn "  $line"
+      done <<< "$conflict_inputs"
+      warn "Review/split these inputs in $dst_dir before starting '${service_name}.service'."
+    fi
+  fi
+
+  # Remember this tenant instance in instances.db for future update-all / deprovision
+  registry_upsert "$inst_name" "$dst_dir" "$service_name" "$src_dir" "$splunk_user" "$splunk_group"
+  log "Registered '$inst_name' in $REGISTRY_FILE"
+
+  # Ownership & SELinux (RHEL)
+  if [[ "$(id -u)" -eq 0 ]]; then
+    log "Setting ownership to ${splunk_user}:${splunk_group} on $dst_dir..."
+    chown -R "${splunk_user}:${splunk_group}" "$dst_dir"
+
+    if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+      if command -v restorecon >/dev/null 2>&1; then
+        log "SELinux is enabled; restoring file contexts on $dst_dir..."
+        restorecon -RF "$dst_dir" || warn "restorecon returned non-zero; verify SELinux contexts manually if needed."
+      fi
+    fi
+  fi
+
+  # Systemd service unit
+  if [[ "$manage_systemd" == "true" ]] && command -v systemctl >/dev/null 2>&1; then
+    write_systemd_unit "$service_name" "$dst_dir" "$splunk_user" "$splunk_group" "$cpu_quota" "$mem_max"
+  fi
+
+  # Start logic
+  local should_start="false"
+  case "$start_mode" in
+    always) should_start="true" ;;
+    never)  should_start="false" ;;
+    auto)
+      if [[ "$existing_target" == "true" && "$was_running" == "true" ]]; then
+        should_start="true"
+      fi
+      ;;
+  esac
+
+  if [[ "$should_start" == "true" ]]; then
+    start_instance "$dst_dir" "$service_name" "$splunk_user" "$manage_systemd"
+  else
+    if [[ "$existing_target" == "false" ]]; then
+      log "Provision complete for '$inst_name' (left stopped so you can review inputs.conf)."
+      if [[ "$manage_systemd" == "true" ]]; then
+        log "Enable & start when ready: sudo systemctl enable --now ${service_name}.service"
+      else
+        log "Start when ready: sudo -u ${splunk_user} SPLUNK_HOME=${dst_dir} ${dst_dir}/bin/splunk start --accept-license --answer-yes --no-prompt"
+      fi
+    else
+      log "Update complete for '$inst_name' (left stopped because it was not running or --no-start was passed)."
+    fi
+  fi
+
+  log "Finished '$inst_name' -> Splunk $(get_splunk_version "$dst_dir"), GUID: $(get_splunk_guid "$dst_dir")"
+}
+
+# ==============================================================================
+# COMMAND: update-all (patch/upgrade every registered tenant from main Splunk)
+# ==============================================================================
+cmd_update_all() {
+  local pass_args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --mlf-home)
+        set_mlf_home "${2:-}"
+        pass_args+=("$1" "${2:-}")
+        shift 2
+        ;;
+      -h|--help)
+        usage; exit 0
+        ;;
+      *)
+        pass_args+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  local names inst_name count=0
+  names="$(list_all_instance_names)"
+
+  while IFS= read -r inst_name; do
+    [[ -n "$inst_name" ]] || continue
+    count=$((count + 1))
+    log ">>> Updating tenant #${count}: ${inst_name}"
+    if (( ${#pass_args[@]} > 0 )); then
+      cmd_provision_or_update "true" "$inst_name" "${pass_args[@]}"
+    else
+      cmd_provision_or_update "true" "$inst_name"
+    fi
+  done <<< "$names"
+
+  if (( count == 0 )); then
+    warn "No registered Splunk MLF instances found in $REGISTRY_FILE or $INSTANCES_DIR."
+  else
+    log "Completed update-all across $count registered tenant instance(s)."
+  fi
+}
+
+# ==============================================================================
+# COMMAND: status / list
+# ==============================================================================
+cmd_status() {
+  local src_override=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -s|--source) src_override="${2:-}"; shift 2 ;;
+      --mlf-home)  set_mlf_home "${2:-}"; shift 2 ;;
+      -h|--help)   usage; exit 0 ;;
+      *)           die "Unknown option for status: $1" ;;
+    esac
+  done
+
+  local base_src
+  base_src="$(resolve_source_dir "$src_override" "")"
+  local base_ver="unknown"
+
+  printf '%-16s %-10s %-10s %-36s %-6s %-6s %-7s %-10s %s\n' \
+    "INSTANCE" "VERSION" "PATCH" "GUID" "MGMT" "WEB" "KV" "STATE" "PATH"
+  printf '%-16s %-10s %-10s %-36s %-6s %-6s %-7s %-10s %s\n' \
+    "--------" "-------" "-----" "----" "----" "---" "--" "-----" "----"
+
+  if [[ -d "$base_src" && -x "$base_src/bin/splunk" ]]; then
+    local base_guid base_state="stopped"
+    base_ver="$(get_splunk_version "$base_src")"
+    base_guid="$(get_splunk_guid "$base_src")"
+    if [[ -n "$(find_target_pids "$base_src")" ]]; then
+      base_state="running"
+    fi
+    printf '%-16s %-10s %-10s %-36s %-6s %-6s %-7s %-10s %s\n' \
+      "[main]" "$base_ver" "SOURCE" "$base_guid" "8089*" "8000*" "8191*" "$base_state" "$base_src"
+  fi
+
+  local inst_name reg_line inst_dir svc ver patch_status guid mgmt web kv kv_dis state
+  while IFS= read -r inst_name; do
+    [[ -n "$inst_name" ]] || continue
+    reg_line="$(registry_get "$inst_name")"
+    if [[ -n "$reg_line" ]]; then
+      IFS='|' read -r _ inst_dir svc _ _ _ _ <<< "$reg_line"
+    else
+      inst_dir="${INSTANCES_DIR}/${inst_name}"
+      svc="$inst_name"
+    fi
+
+    if [[ ! -d "$inst_dir" ]]; then
+      printf '%-16s %-10s %-10s %-36s %-6s %-6s %-7s %-10s %s\n' \
+        "$inst_name" "-" "MISSING" "-" "-" "-" "-" "missing" "$inst_dir"
+      continue
+    fi
+
+    ver="$(get_splunk_version "$inst_dir")"
+    if [[ "$base_ver" != "unknown" && "$ver" != "$base_ver" ]]; then
+      patch_status="OUTDATED"
+    elif [[ "$base_ver" != "unknown" ]]; then
+      patch_status="OK"
+    else
+      patch_status="-"
+    fi
+
+    guid="$(get_splunk_guid "$inst_dir")"
+    mgmt="$(get_ini_value "$inst_dir/etc/system/local/web.conf" "settings" "mgmtHostPort" | awk -F: '{print $NF}')"
+    web="$(get_ini_value "$inst_dir/etc/system/local/web.conf" "settings" "httpport")"
+    kv_dis="$(get_ini_value "$inst_dir/etc/system/local/server.conf" "kvstore" "disabled")"
+    if [[ "$kv_dis" == "true" || "$kv_dis" == "1" ]]; then
+      kv="off"
+    else
+      kv="$(get_ini_value "$inst_dir/etc/system/local/server.conf" "kvstore" "port")"
+    fi
+
+    if command -v systemctl >/dev/null 2>&1 && [[ -f "/etc/systemd/system/${svc}.service" ]]; then
+      state="$(systemctl is-active "${svc}.service" 2>/dev/null || true)"
+      [[ -n "$state" ]] || state="inactive"
+    elif [[ -n "$(find_target_pids "$inst_dir")" ]]; then
+      state="running"
+    else
+      state="stopped"
+    fi
+
+    printf '%-16s %-10s %-10s %-36s %-6s %-6s %-7s %-10s %s\n' \
+      "$inst_name" "$ver" "$patch_status" "$guid" "${mgmt:--}" "${web:--}" "${kv:--}" "$state" "$inst_dir"
+  done <<< "$(list_all_instance_names)"
+}
+
+# ==============================================================================
+# COMMAND: deprovision / delete / remove
+# ==============================================================================
+cmd_deprovision() {
+  local inst_name=""
+  local dst_dir=""
+  local service_name=""
+  local backup_base=""
+  local confirm="false"
+  local do_backup="true"
+  local manage_systemd="true"
+  local dry_run="false"
+
+  if [[ $# -gt 0 && "$1" != -* ]]; then
+    inst_name="$1"
+    shift
+  fi
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -t|--target)       dst_dir="${2:-}"; shift 2 ;;
+      --service-name)    service_name="${2:-}"; shift 2 ;;
+      --mlf-home)        set_mlf_home "${2:-}"; shift 2 ;;
+      --backup-dir)      backup_base="${2:-}"; shift 2 ;;
+      --yes)             confirm="true"; shift ;;
+      --no-backup)       do_backup="false"; shift ;;
+      --no-systemd)      manage_systemd="false"; shift ;;
+      --dry-run)         dry_run="true"; shift ;;
+      -h|--help)         usage; exit 0 ;;
+      *)                 die "Unknown option for deprovision: $1" ;;
+    esac
+  done
+
+  [[ -n "$inst_name" ]] || die "Specify instance name to deprovision. Example: sudo splunkmlf deprovision splunk_app1 --yes"
+  validate_instance_name "$inst_name"
+
+  local reg_line reg_dst="" reg_svc="" reg_src="" reg_user=""
+  reg_line="$(registry_get "$inst_name")"
+  if [[ -n "$reg_line" ]]; then
+    IFS='|' read -r _ reg_dst reg_svc reg_src reg_user _ _ <<< "$reg_line"
+  fi
+
+  dst_dir="$(normalize_path "${dst_dir:-${reg_dst:-${INSTANCES_DIR}/${inst_name}}}")"
+  service_name="${service_name:-${reg_svc:-${inst_name}}}"
+  backup_base="${backup_base:-${BACKUP_BASE}}"
+
+  case "$dst_dir" in
+    ""|"/"|"/opt"|"/etc"|"/var"|"/usr"|"/home"|"/root"|"/tmp"|"/bin"|"/sbin"|"$MLF_HOME"|"$INSTANCES_DIR"|"$SRC_DIR")
+      die "Refusing to delete unsafe directory: '$dst_dir'"
+      ;;
+  esac
+
+  if [[ ! -d "$dst_dir" && -z "$reg_line" ]]; then
+    die "Instance '$inst_name' not found in registry ($REGISTRY_FILE) or at '$dst_dir'."
+  fi
+
+  if [[ "$dry_run" == "true" ]]; then
+    log "[DRY-RUN] Would stop & disable ${service_name}.service, back up configs (backup=$do_backup), delete $dst_dir, remove /etc/systemd/system/${service_name}.service, and unregister '$inst_name' from $REGISTRY_FILE."
+    return 0
+  fi
+
+  if [[ "$confirm" != "true" ]]; then
+    die "Refusing to deprovision '$inst_name' ($dst_dir) without --yes flag."
+  fi
+
+  if [[ "$(id -u)" -ne 0 && "$manage_systemd" == "true" ]]; then
+    die "Please run as root (sudo) to stop and remove systemd services (or pass --no-systemd for local testing)."
+  fi
+
+  local owner="${reg_user:-splunk}"
+  if [[ -d "$dst_dir" ]]; then
+    owner="$(stat -c '%U' "$dst_dir" 2>/dev/null || echo "$owner")"
+    if is_instance_running "$dst_dir" "$service_name" "$manage_systemd"; then
+      stop_instance "$dst_dir" "$service_name" "$owner" "$manage_systemd"
+    fi
+    if [[ "$do_backup" == "true" ]]; then
+      backup_instance_state "${reg_src:-$SRC_DIR}" "$dst_dir" "${inst_name}-deprovisioned" "$backup_base"
+    fi
+  fi
+
+  if [[ "$manage_systemd" == "true" ]] && command -v systemctl >/dev/null 2>&1; then
+    local unit_file="/etc/systemd/system/${service_name}.service"
+    if [[ -f "$unit_file" ]]; then
+      systemctl disable "${service_name}.service" 2>/dev/null || true
+      rm -f "$unit_file"
+      systemctl daemon-reload
+      log "Removed systemd unit: $unit_file"
+    fi
+  fi
+
+  if [[ -d "$dst_dir" ]]; then
+    rm -rf "$dst_dir"
+    log "Removed directory: $dst_dir"
+  fi
+
+  registry_remove "$inst_name"
+  log "Unregistered '$inst_name' from $REGISTRY_FILE"
+  log "Deprovision complete for '$inst_name'."
+}
+
+# ==============================================================================
+# COMMAND: config (view or update saved paths in mlf.conf)
+# ==============================================================================
+cmd_config() {
+  local new_src="" new_inst="" new_bak=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -s|--source)       new_src="${2:-}"; shift 2 ;;
+      --instances-dir)   new_inst="${2:-}"; shift 2 ;;
+      --backup-dir)      new_bak="${2:-}"; shift 2 ;;
+      --mlf-home)        set_mlf_home "${2:-}"; shift 2 ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: sudo splunkmlf config [OPTIONS]
+
+Without options, prints current Splunk MLF configuration and auto-detected
+main Splunk path.
+
+Options:
+  -s, --source DIR          Set default main Splunk directory (SRC_DIR)
+      --instances-dir DIR   Set default tenant instances directory
+      --backup-dir DIR      Set default backup directory
+      --mlf-home DIR        Override Splunk MLF home (default: /opt/SplunkMLF)
+EOF
+        exit 0
+        ;;
+      *) die "Unknown option for config: $1" ;;
+    esac
+  done
+
+  local conf_file="${MLF_HOME}/conf/mlf.conf"
+  if [[ -n "$new_src" || -n "$new_inst" || -n "$new_bak" ]]; then
+    mkdir -p "$(dirname "$conf_file")"
+    [[ -f "$conf_file" ]] || : > "$conf_file"
+    if [[ -n "$new_src" ]]; then
+      new_src="$(normalize_path "$new_src")"
+      [[ -x "${new_src}/bin/splunk" ]] || warn "Splunk binary not found at '${new_src}/bin/splunk' yet."
+      set_kv_value "$conf_file" "SRC_DIR" "\"${new_src}\""
+      SRC_DIR="$new_src"
+      log "Updated SRC_DIR=${new_src} in ${conf_file}"
+    fi
+    if [[ -n "$new_inst" ]]; then
+      new_inst="$(normalize_path "$new_inst")"
+      mkdir -p "$new_inst"
+      set_kv_value "$conf_file" "INSTANCES_DIR" "\"${new_inst}\""
+      INSTANCES_DIR="$new_inst"
+      log "Updated INSTANCES_DIR=${new_inst} in ${conf_file}"
+    fi
+    if [[ -n "$new_bak" ]]; then
+      new_bak="$(normalize_path "$new_bak")"
+      mkdir -p "$new_bak"
+      set_kv_value "$conf_file" "BACKUP_BASE" "\"${new_bak}\""
+      BACKUP_BASE="$new_bak"
+      log "Updated BACKUP_BASE=${new_bak} in ${conf_file}"
+    fi
+  fi
+
+  local detected="not found"
+  detected="$(detect_main_splunk 2>/dev/null || echo 'not found')"
+
+  printf 'Config File     : %s\n' "$conf_file"
+  printf 'MLF_HOME        : %s\n' "$MLF_HOME"
+  printf 'SRC_DIR         : %s\n' "$SRC_DIR"
+  printf 'INSTANCES_DIR   : %s\n' "$INSTANCES_DIR"
+  printf 'BACKUP_BASE     : %s\n' "$BACKUP_BASE"
+  printf 'REGISTRY_FILE   : %s\n' "$REGISTRY_FILE"
+  printf 'Auto-detected   : %s\n' "$detected"
+}
+
+# ==============================================================================
+# MAIN DISPATCH
+# ==============================================================================
+if [[ $# -eq 0 ]]; then
+  usage
+  exit 1
+fi
+
+CMD="$1"
+shift
+
+case "$CMD" in
+  provision|create|deploy|clone)   cmd_provision_or_update "false" "$@" ;;
+  update|sync|upgrade)             cmd_provision_or_update "true" "$@" ;;
+  update-all|sync-all|upgrade-all) cmd_update_all "$@" ;;
+  deprovision|delete|remove)       cmd_deprovision "$@" ;;
+  status|list)                     cmd_status "$@" ;;
+  config)                          cmd_config "$@" ;;
+  version|-v|--version)            printf 'Splunk Multi Level Forwarder (Splunk MLF) v%s\n' "$MLF_VERSION" ;;
+  -h|--help|help)                  usage ;;
+  *)                               die "Unknown command: '$CMD' (run 'splunkmlf --help' for usage)" ;;
+esac

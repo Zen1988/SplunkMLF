@@ -1,2 +1,169 @@
-# SplunkMLF
-It is use to scale the Splunk in same OS by running as multiple instance
+# Splunk Multi Level Forwarder (Splunk MLF)
+
+**Splunk Multi Level Forwarder (Splunk MLF)** scales Splunk Heavy Forwarders on a single **Red Hat Enterprise Linux (RHEL 7/8/9)** host by running isolated, multi-tenant Splunk instances managed under `/opt/SplunkMLF` — without containers, images, or PVCs.
+
+## Why Splunk MLF?
+
+- **Bypass per-instance bottlenecks**: Scale past the single-`splunkd` ingestion pipeline ceiling (`parallelIngestionPipelines`) on hosts with plenty of CPU and RAM.
+- **Keep a single host IP**: Every tenant instance shares the same RHEL server IP, avoiding firewall/ACL re-whitelisting when upstream/downstream systems only recognize one HF IP.
+- **Clean multi-tenant isolation**: Each tenant gets its own directory (`/opt/SplunkMLF/instances/splunk_app1`), unique GUID, ports, `var/` state (fishbucket/KV Store), and dedicated `systemd` service (`splunk_app1.service`) with optional cgroup CPU/RAM caps.
+- **Vulnerability & patch management (`update-all`)**: Every provisioned tenant is remembered in `/opt/SplunkMLF/conf/instances.db`. When you upgrade/patch main `/opt/splunk` for security fixes (CVEs), run `sudo splunkmlf update-all` to automatically stop each tenant, back up its GUID/secrets/configs, replace all Splunk binaries/libraries/defaults, restore its GUID/configs, and restart it.
+
+---
+
+## Directory Layout (RHEL)
+
+```text
+/opt/SplunkMLF/
+├── bin/
+│   └── splunkmlf                    # CLI (symlinked to /usr/local/bin/splunkmlf)
+├── conf/
+│   ├── mlf.conf                     # Global defaults (source dir, base ports, limits)
+│   └── instances.db                 # Persistent registry of provisioned tenants
+├── instances/
+│   ├── splunk_app1/                 # Tenant 1 Splunk instance -> splunk_app1.service
+│   └── splunk_app2/                 # Tenant 2 Splunk instance -> splunk_app2.service
+└── backups/
+    └── splunk_app1-YYYYMMDD-HHMMSS/ # Automatic pre-update & pre-deprovision backups
+```
+
+---
+
+## Installation (RHEL 7/8/9)
+
+Prerequisites: `rsync` (`sudo dnf install -y rsync` or `sudo yum install -y rsync`) and an existing base Splunk installation (e.g., `/opt/splunk` or `/mnt/opt/splunk`).
+
+```bash
+git clone https://github.com/Zen1988/SplunkMLF.git
+cd SplunkMLF
+sudo ./install.sh
+```
+
+During installation, `install.sh` **automatically detects** your existing main Splunk path (checking running `splunkd` processes, existing `systemd` units, `/etc/init.d/splunk`, `$SPLUNK_HOME`, and common mount paths like `/mnt/opt/splunk`) and prompts you to confirm:
+1. **Main Splunk directory (`SRC_DIR`)** — e.g., `/mnt/opt/splunk`
+2. **Tenant instances directory (`INSTANCES_DIR`)** — automatically suggests the same mount/volume as your main Splunk (e.g., `/mnt/opt/SplunkMLF/instances`) so you don't fill up a small root `/opt` partition
+3. **Backup directory (`BACKUP_BASE`)** — e.g., `/mnt/opt/SplunkMLF/backups`
+
+You can also run non-interactively with flags or update saved paths anytime later:
+
+```bash
+# Non-interactive install pointing to /mnt/opt/splunk:
+sudo ./install.sh -s /mnt/opt/splunk -y
+
+# View or change saved default paths later:
+sudo splunkmlf config
+sudo splunkmlf config --source /mnt/opt/splunk --instances-dir /mnt/opt/SplunkMLF/instances
+```
+
+---
+
+## Usage
+
+### 1. Provision a New Tenant Instance
+
+Creates `/opt/SplunkMLF/instances/splunk_app1`, assigns collision-free ports automatically, removes the source GUID (so a unique GUID is generated on first boot), registers the tenant in `/opt/SplunkMLF/conf/instances.db`, sets ownership & SELinux contexts, and creates `/etc/systemd/system/splunk_app1.service`:
+
+```bash
+# Basic provision (auto-allocates mgmt/web/appserver/kvstore ports)
+sudo splunkmlf provision splunk_app1
+
+# Provision another tenant with systemd CPU & memory limits
+sudo splunkmlf provision splunk_app2 --cpu-quota 400% --memory-max 8G
+
+# Provision with custom ports or custom directory
+sudo splunkmlf provision splunk_app3 \
+  --target /opt/splunk_app3 \
+  --mgmt-port 18095 --kvstore-port 18195 --disable-kvstore
+
+# Preview without making changes
+sudo splunkmlf provision splunk_app1 --dry-run
+```
+
+After provisioning, review any copied `inputs.conf` files (so tenants don't listen on the same port or ingest the same files twice), then enable and start the service:
+
+```bash
+sudo systemctl enable --now splunk_app1.service
+```
+
+> **Aliases**: `create`, `deploy`, and `clone` work identically to `provision`.
+
+---
+
+### 2. Check Status & Patch Drift
+
+Inspect all registered tenants, their Splunk versions, whether any tenant is **`OUTDATED`** compared to main `/opt/splunk`, GUIDs, assigned ports, and systemd states:
+
+```bash
+sudo splunkmlf status
+```
+
+Example output after upgrading main `/opt/splunk` from `9.2.1` to `9.3.2`:
+
+```text
+INSTANCE         VERSION    PATCH      GUID                                 MGMT   WEB    KV      STATE      PATH
+--------         -------    -----      ----                                 ----   ---    --      -----      ----
+[main]           9.3.2      SOURCE     11111111-...                         8089*  8000*  8191*   running    /opt/splunk
+splunk_app1      9.2.1      OUTDATED   22222222-...                         18089  18000  18191   active     /opt/SplunkMLF/instances/splunk_app1
+splunk_app2      9.2.1      OUTDATED   33333333-...                         18090  18001  18192   active     /opt/SplunkMLF/instances/splunk_app2
+```
+
+---
+
+### 3. Update / Patch Instances After Upgrading Main `/opt/splunk`
+
+Whenever you upgrade or apply security patches to `/opt/splunk`:
+
+```bash
+# Update ALL remembered/registered HF tenants in one command:
+sudo splunkmlf update-all
+
+# Or update a single tenant:
+sudo splunkmlf update splunk_app1
+```
+
+**What happens automatically during every update:**
+1. Stops the tenant's systemd service cleanly and verifies no `splunkd`/`mongod` processes remain.
+2. Creates a timestamped backup under `/opt/SplunkMLF/backups/<tenant>-<timestamp>/` containing:
+   - `etc/instance.cfg` (unique tenant GUID)
+   - `etc/splunk-launch.conf`
+   - `etc/passwd`
+   - `etc/auth/` (`splunk.secret`, `server.pem`, and any custom certificates)
+   - `etc/system/local/` (`server.conf`, `web.conf`, `inputs.conf`, `outputs.conf`, etc.)
+   - `etc/users/`, `etc/licenses/`, `etc/disabled-apps/`
+   - `etc/apps/*/local/` and `etc/apps/*/metadata/local.meta`
+   - Any tenant-only apps in `etc/apps/` that do not exist in main `/opt/splunk`
+3. Replaces Splunk binaries, libraries, OpenSSL/Python runtimes, and built-in app defaults from main `/opt/splunk` (`rsync --delete` removes obsolete/vulnerable old-version files), while leaving the tenant's `var/` (`fishbucket`, `kvstore`, `modinputs`) intact and blocking main `/opt/splunk`'s `local/` configs from leaking into tenants.
+4. Restores the tenant's GUID, `splunk.secret`, `server.pem`, custom certs (while keeping upgraded Splunk default CA bundles), and all tenant configs.
+5. Restores ownership (`chown`) and RHEL SELinux contexts (`restorecon`), then restarts the service if it was running before the update.
+
+> **Aliases**: `sync` / `upgrade` (for `update`) and `sync-all` / `upgrade-all` (for `update-all`).
+
+---
+
+### 4. Deprovision (Delete) a Tenant Instance
+
+Cleanly stops the tenant service, backs up its GUID and configs to `/opt/SplunkMLF/backups/<tenant>-deprovisioned-<timestamp>/`, disables and removes `/etc/systemd/system/<tenant>.service`, deletes the instance directory, and unregisters it from `/opt/SplunkMLF/conf/instances.db`:
+
+```bash
+# Preview deprovision first
+sudo splunkmlf deprovision splunk_app2 --dry-run
+
+# Deprovision (backs up configs before deleting)
+sudo splunkmlf deprovision splunk_app2 --yes
+
+# Deprovision without keeping a backup
+sudo splunkmlf deprovision splunk_app2 --yes --no-backup
+```
+
+> **Aliases**: `delete` and `remove` work identically to `deprovision`.
+
+---
+
+## Configuration
+
+Edit `/opt/SplunkMLF/conf/mlf.conf` to customize global defaults:
+
+- `SRC_DIR` — Main Splunk installation path (default: `/opt/splunk`)
+- `BASE_MGMT_PORT`, `BASE_WEB_PORT`, `BASE_APPSERVER_PORT`, `BASE_KVSTORE_PORT` — Starting ports for automatic port allocation
+- `DEFAULT_ENABLE_WEB`, `DEFAULT_DISABLE_KVSTORE` — Defaults for newly provisioned Heavy Forwarders
+- `SYSTEMD_LIMIT_NOFILE`, `SYSTEMD_LIMIT_NPROC`, `SYSTEMD_CPU_QUOTA`, `SYSTEMD_MEMORY_MAX` — Default RHEL `systemd` limits per tenant
