@@ -20,6 +20,10 @@
 ├── conf/
 │   ├── mlf.conf                     # Global defaults (source dir, base ports, limits)
 │   └── instances.db                 # Persistent registry of provisioned tenants
+├── scripts/
+│   └── configure_splunk_compression.sh  # Indexer zstd/TSIDX helper
+├── compiled/
+│   └── main-YYYYMMDD-HHMMSS/        # Compiled active inputs.conf & outputs.conf
 ├── instances/
 │   ├── splunk_app1/                 # Tenant 1 Splunk instance -> splunk_app1.service
 │   └── splunk_app2/                 # Tenant 2 Splunk instance -> splunk_app2.service
@@ -36,9 +40,9 @@ Prerequisites: `rsync` (`sudo dnf install -y rsync` or `sudo yum install -y rsyn
 ### Option 1: Download Release Package (No `git` required)
 
 ```bash
-curl -LO https://github.com/Zen1988/SplunkMLF/releases/latest/download/splunkmlf-v1.2.0.tar.gz
-tar -xzf splunkmlf-v1.2.0.tar.gz
-cd splunkmlf-v1.2.0
+curl -LO https://github.com/Zen1988/SplunkMLF/releases/latest/download/splunkmlf-v1.3.0.tar.gz
+tar -xzf splunkmlf-v1.3.0.tar.gz
+cd splunkmlf-v1.3.0
 sudo ./install.sh
 ```
 
@@ -70,66 +74,133 @@ sudo splunkmlf config --source /mnt/opt/splunk --instances-dir /mnt/opt/SplunkML
 
 ## Usage
 
-### 1. Provision a New Tenant Instance
+### 1. Compile Messy Active Configs (`inputs.conf` & `outputs.conf`)
 
-Creates `/opt/SplunkMLF/instances/splunk_app1`, assigns collision-free ports automatically, removes the source GUID (so a unique GUID is generated on first boot), registers the tenant in `/opt/SplunkMLF/conf/instances.db`, sets ownership & SELinux contexts, and creates `/etc/systemd/system/splunk_app1.service`:
+On legacy Heavy Forwarders with many untracked apps, compile every **active** `inputs.conf` and `outputs.conf` stanza (filtering out disabled stanzas and resolving app `default/` → `local/` → `system/local/` precedence) into two clean drop-in files with `# Found in: <file>:<line>` provenance comments above every stanza:
 
 ```bash
-# Basic provision (auto-allocates mgmt/web/appserver/kvstore ports)
+# Compile active inputs.conf & outputs.conf from main Splunk (auto-detected or mlf.conf)
+sudo splunkmlf compile
+
+# Or specify a custom source directory and output folder
+sudo splunkmlf compile --source /mnt/opt/splunk --output-dir /tmp/compiled_hf
+
+# Include disabled stanzas (commented out) for full audit visibility
+sudo splunkmlf compile --include-disabled
+```
+
+Example compiled `inputs.conf` output:
+
+```ini
+# ------------------------------------------------------------------------------
+# Found in:
+#   - /mnt/opt/splunk/etc/apps/TA-firewall/default/inputs.conf:14
+#   - /mnt/opt/splunk/etc/apps/TA-firewall/local/inputs.conf:3 (override)
+# ------------------------------------------------------------------------------
+[udp://514]
+connection_host = ip
+sourcetype = cisco:asa
+disabled = 0
+```
+
+---
+
+### 2. Provision a New Tenant Instance
+
+Creates `<INSTANCES_DIR>/splunk_app1`, assigns collision-free ports automatically, removes the source GUID (so a unique GUID is generated on first boot), registers the tenant in `/opt/SplunkMLF/conf/instances.db`, runs an automatic cross-instance conflict scan against `[main]` and all other tenants, sets ownership & SELinux contexts, and creates `/etc/systemd/system/splunk_app1.service`:
+
+```bash
+# Basic provision (uses saved SRC_DIR from mlf.conf or auto-detected main Splunk)
 sudo splunkmlf provision splunk_app1
+
+# Provision from a custom source directory (e.g., /mnt/opt/splunk)
+sudo splunkmlf provision splunk_app1 --source /mnt/opt/splunk
 
 # Provision another tenant with systemd CPU & memory limits
 sudo splunkmlf provision splunk_app2 --cpu-quota 400% --memory-max 8G
 
-# Provision with custom ports or custom directory
+# Provision with custom source, custom target directory, and custom ports
 sudo splunkmlf provision splunk_app3 \
-  --target /opt/splunk_app3 \
+  --source /mnt/opt/splunk \
+  --target /mnt/opt/splunk_app3 \
   --mgmt-port 18095 --kvstore-port 18195 --disable-kvstore
 
 # Preview without making changes
 sudo splunkmlf provision splunk_app1 --dry-run
 ```
 
-After provisioning, review any copied `inputs.conf` files (so tenants don't listen on the same port or ingest the same files twice), then enable and start the service:
+---
+
+### 3. Check Config Conflicts Across Main + All Tenants
+
+Before starting a new tenant (or after editing configs), run `check-conflicts` to scan **main Splunk (`[main]`) + every MLF tenant instance** for:
+- **Port conflicts** (`mgmtHostPort`, `httpport`, `appServerPorts`, `kvstore`, `splunktcp`, `splunktcp-ssl`, `tcp`, `tcp-ssl`, `udp`, and active HEC `[http]`)
+- **Duplicate active data inputs** (`monitor://`, `batch://`, `script://`, HEC tokens, modular inputs)
+- **Duplicate identities** (`guid` in `instance.cfg`, `serverName` in `server.conf`)
+
+```bash
+sudo splunkmlf check-conflicts
+# Or specify a custom main Splunk source directory:
+sudo splunkmlf check-conflicts --source /mnt/opt/splunk
+```
+
+Example output when conflicts are found (exits with code `2` until resolved, `0` when clean):
+
+```text
+[PORT CONFLICT] TCP:9997 (2 conflicting definitions across 2 instance(s))
+  - [main          ] [splunktcp://9997]                 -> /mnt/opt/splunk/etc/apps/org_inputs/local/inputs.conf:12
+  - [splunk_app1   ] [splunktcp://9997]                 -> /mnt/opt/SplunkMLF/instances/splunk_app1/etc/apps/org_inputs/local/inputs.conf:12
+
+[DUPLICATE INPUT] monitor:///var/log/firewall.log (2 instances ingesting the same active input)
+  - [main          ] [monitor:///var/log/firewall.log]  -> /mnt/opt/splunk/etc/apps/TA-fw/local/inputs.conf:4
+  - [splunk_app1   ] [monitor:///var/log/firewall.log]  -> /mnt/opt/SplunkMLF/instances/splunk_app1/etc/apps/TA-fw/local/inputs.conf:4
+```
+
+Once `sudo splunkmlf check-conflicts` passes with 0 conflicts, enable and start the service:
 
 ```bash
 sudo systemctl enable --now splunk_app1.service
 ```
 
-> **Aliases**: `create`, `deploy`, and `clone` work identically to `provision`.
+> **Aliases**: `create` / `deploy` / `clone` (for `provision`), `compile-config` / `merge-config` (for `compile`), `conflicts` / `check` (for `check-conflicts`).
 
 ---
 
-### 2. Check Status & Patch Drift
+### 4. Check Status & Patch Drift
 
 Inspect all registered tenants, their Splunk versions, whether any tenant is **`OUTDATED`** compared to main `/opt/splunk`, GUIDs, assigned ports, and systemd states:
 
 ```bash
 sudo splunkmlf status
+# Or specify a custom main Splunk source directory:
+sudo splunkmlf status --source /mnt/opt/splunk
 ```
 
-Example output after upgrading main `/opt/splunk` from `9.2.1` to `9.3.2`:
+Example output after upgrading main `/mnt/opt/splunk` from `9.2.1` to `9.3.2`:
 
 ```text
 INSTANCE         VERSION    PATCH      GUID                                 MGMT   WEB    KV      STATE      PATH
 --------         -------    -----      ----                                 ----   ---    --      -----      ----
-[main]           9.3.2      SOURCE     11111111-...                         8089*  8000*  8191*   running    /opt/splunk
-splunk_app1      9.2.1      OUTDATED   22222222-...                         18089  18000  18191   active     /opt/SplunkMLF/instances/splunk_app1
-splunk_app2      9.2.1      OUTDATED   33333333-...                         18090  18001  18192   active     /opt/SplunkMLF/instances/splunk_app2
+[main]           9.3.2      SOURCE     11111111-...                         8089*  8000*  8191*   running    /mnt/opt/splunk
+splunk_app1      9.2.1      OUTDATED   22222222-...                         18089  18000  18191   active     /mnt/opt/SplunkMLF/instances/splunk_app1
+splunk_app2      9.2.1      OUTDATED   33333333-...                         18090  18001  18192   active     /mnt/opt/SplunkMLF/instances/splunk_app2
 ```
 
 ---
 
-### 3. Update / Patch Instances After Upgrading Main `/opt/splunk`
+### 5. Update / Patch Instances After Upgrading Main Splunk
 
-Whenever you upgrade or apply security patches to `/opt/splunk`:
+Whenever you upgrade or apply security patches to your main Splunk directory (`/opt/splunk` or `/mnt/opt/splunk`):
 
 ```bash
 # Update ALL remembered/registered HF tenants in one command:
 sudo splunkmlf update-all
 
+# Or explicitly specify a custom source directory:
+sudo splunkmlf update-all --source /mnt/opt/splunk
+
 # Or update a single tenant:
-sudo splunkmlf update splunk_app1
+sudo splunkmlf update splunk_app1 --source /mnt/opt/splunk
 ```
 
 **What happens automatically during every update:**
@@ -151,7 +222,7 @@ sudo splunkmlf update splunk_app1
 
 ---
 
-### 4. Deprovision (Delete) a Tenant Instance
+### 6. Deprovision (Delete) a Tenant Instance
 
 Cleanly stops the tenant service, backs up its GUID and configs to `/opt/SplunkMLF/backups/<tenant>-deprovisioned-<timestamp>/`, disables and removes `/etc/systemd/system/<tenant>.service`, deletes the instance directory, and unregisters it from `/opt/SplunkMLF/conf/instances.db`:
 

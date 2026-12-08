@@ -167,6 +167,11 @@ if [[ -f "${MLF_HOME}/conf/mlf.conf" ]]; then
   SAVED_BACKUPS="$(awk -F= '/^[[:space:]]*BACKUP_BASE=/{gsub(/["[:space:]]/,"",$2); print $2; exit}' "${MLF_HOME}/conf/mlf.conf" || true)"
 fi
 
+# Ignore stale saved SRC_DIR (e.g. default /opt/splunk) if auto-detect found a real Splunk install
+if [[ -n "$SAVED_SRC" && ! -x "${SAVED_SRC}/bin/splunk" && -x "${DETECTED_SRC}/bin/splunk" ]]; then
+  SAVED_SRC=""
+fi
+
 DEFAULT_SRC="${OPT_SRC_DIR:-${SAVED_SRC:-$DETECTED_SRC}}"
 
 if [[ -z "$OPT_SRC_DIR" ]]; then

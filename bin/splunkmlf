@@ -28,7 +28,7 @@
 
 set -euo pipefail
 
-MLF_VERSION="1.2.0"
+MLF_VERSION="1.3.0"
 
 # ------------------------------- Defaults -------------------------------------
 MLF_HOME="${MLF_HOME:-/opt/SplunkMLF}"
@@ -84,11 +84,21 @@ Commands:
                               restores GUID & configs).
                               Aliases: sync, upgrade
   update-all [opts]           Update ALL registered tenant instances from main
-                              Splunk (use after patching main /opt/splunk).
+                              Splunk (use after patching main Splunk).
                               Aliases: sync-all, upgrade-all
   deprovision <name> [opts]   Stop, back up configs, remove systemd unit, delete
                               files, and unregister a tenant (requires --yes).
                               Aliases: delete, remove
+  compile [name] [opts]       Compile all ACTIVE inputs.conf and outputs.conf
+                              across apps/local into clean single files with
+                              source file:line provenance comments on top of
+                              each stanza (default: compiles main Splunk).
+                              Aliases: compile-config, merge-config
+  check-conflicts [opts]      Scan main Splunk + ALL tenant instances for
+                              conflicting listener ports, duplicate active
+                              inputs, and duplicate GUID/serverName, pointing
+                              to exact file paths and line numbers.
+                              Aliases: conflicts, check
   status                      List main Splunk and all registered tenants with
                               version, patch status (OK/OUTDATED), GUID, ports,
                               and systemd service state.
@@ -121,29 +131,31 @@ Provision / Update Options:
       --no-start              Do not start instance after provision / update
       --dry-run               Preview actions without making changes
 
+Compile Options:
+  -s, --source DIR            Splunk directory to compile (default: main Splunk)
+  -o, --output-dir DIR        Output directory for compiled inputs.conf & outputs.conf
+      --include-disabled      Include disabled stanzas as commented blocks
+      --include-builtin       Also include built-in Splunk app default/ configs
+
 Deprovision Options:
       --yes                   Confirm deletion of the tenant instance
       --no-backup             Skip backing up tenant configs before deletion
 
 Examples:
-  # 1. Provision a new tenant (creates <INSTANCES_DIR>/splunk_app1,
-  #    registers it in instances.db, and creates splunk_app1.service)
-  sudo splunkmlf provision splunk_app1
+  # 1. Compile messy main HF apps into single active inputs.conf & outputs.conf
+  sudo splunkmlf compile --source /mnt/opt/splunk
 
-  # 2. Provision a second tenant with CPU/memory caps
-  sudo splunkmlf provision splunk_app2 --cpu-quota 400% --memory-max 8G
+  # 2. Provision a new tenant from a custom source directory
+  sudo splunkmlf provision splunk_app1 --source /mnt/opt/splunk
 
-  # 3. Check patch status & details of all tenants
-  sudo splunkmlf status
+  # 3. Check for port / duplicate input / identity conflicts across main + tenants
+  sudo splunkmlf check-conflicts
 
-  # 4. After patching/upgrading main Splunk, update ALL tenants at once
+  # 4. After patching main Splunk, update ALL tenants at once
   sudo splunkmlf update-all
 
   # 5. Deprovision a tenant cleanly (backs up configs first by default)
-  sudo splunkmlf deprovision splunk_app2 --yes
-
-  # 6. View or change saved main Splunk path (e.g., /mnt/opt/splunk)
-  sudo splunkmlf config --source /mnt/opt/splunk
+  sudo splunkmlf deprovision splunk_app1 --yes
 EOF
 }
 
@@ -1027,22 +1039,19 @@ cmd_provision_or_update() {
     else
       set_ini_value "$web_conf" "settings" "startwebserver" "0"
     fi
-
-    local conflict_inputs
-    conflict_inputs="$(grep -rnE '^[[:space:]]*\[(splunktcp|splunktcp-ssl|tcp|tcp-ssl|udp|http|monitor)://' \
-      "$dst_dir/etc/system/local/inputs.conf" "$dst_dir"/etc/apps/*/local/inputs.conf 2>/dev/null || true)"
-    if [[ -n "$conflict_inputs" ]]; then
-      warn "Detected input stanzas copied from main Splunk that may collide or duplicate ingestion:"
-      while IFS= read -r line; do
-        warn "  $line"
-      done <<< "$conflict_inputs"
-      warn "Review/split these inputs in $dst_dir before starting '${service_name}.service'."
-    fi
   fi
 
   # Remember this tenant instance in instances.db for future update-all / deprovision
   registry_upsert "$inst_name" "$dst_dir" "$service_name" "$src_dir" "$splunk_user" "$splunk_group"
   log "Registered '$inst_name' in $REGISTRY_FILE"
+
+  # On initial provision, run full cross-instance conflict check (main + all tenants)
+  if [[ "$existing_target" == "false" ]]; then
+    if ! run_conflict_check "$src_dir" "true"; then
+      warn "Conflicts detected above! Split/adjust conflicting ports & inputs before starting '${service_name}.service'."
+      warn "Tip: Run 'sudo splunkmlf compile --source $src_dir' to compile all active inputs.conf/outputs.conf with source file:line comments."
+    fi
+  fi
 
   # Ownership & SELinux (RHEL)
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -1389,6 +1398,635 @@ EOF
 }
 
 # ==============================================================================
+# CONFIG COMPILER & CROSS-INSTANCE CONFLICT ENGINE
+# ==============================================================================
+is_builtin_splunk_app() {
+  case "$1" in
+    SplunkForwarder|SplunkLightForwarder|alert_logevent|alert_webhook|appsbrowser|\
+    introspection_generator_addon|journald_input|launcher|learned|legacy|\
+    python_upgrade_readiness_app|sample_app|search|splunk_archiver|splunk_assist|\
+    splunk_essentials_*|splunk_gdi|splunk_httpinput|splunk_instrumentation|\
+    splunk_internal_metrics|splunk_metrics_workspace|splunk_monitoring_console|\
+    splunk_rapid_diag|splunk_secure_gateway|splunk_webhooks|user-prefs)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Collects <conf_name> files in Splunk precedence order (lowest -> highest):
+#   1. etc/apps/<app>/default/<conf_name> (reverse ASCII, skipping built-in apps unless requested)
+#   2. etc/apps/<app>/local/<conf_name>   (reverse ASCII, ALL apps included)
+#   3. etc/system/local/<conf_name>       (highest precedence)
+collect_conf_files() {
+  local sdir="$1" conf_name="$2" include_builtin="${3:-false}" include_hec_default="${4:-false}"
+  local app_names="" app f
+
+  if [[ -d "$sdir/etc/apps" ]]; then
+    app_names="$(find "$sdir/etc/apps" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | LC_ALL=C sort -r || true)"
+  fi
+
+  # 1. App default/ files
+  while IFS= read -r app; do
+    [[ -n "$app" ]] || continue
+    f="$sdir/etc/apps/$app/default/$conf_name"
+    [[ -f "$f" ]] || continue
+    if [[ "$include_builtin" == "true" ]]; then
+      printf '%s\n' "$f"
+    elif [[ "$include_hec_default" == "true" && "$app" == "splunk_httpinput" && "$conf_name" == "inputs.conf" ]]; then
+      printf '%s\n' "$f"
+    elif ! is_builtin_splunk_app "$app"; then
+      printf '%s\n' "$f"
+    fi
+  done <<< "$app_names"
+
+  # 2. App local/ files (always include ALL apps, including search & splunk_httpinput)
+  while IFS= read -r app; do
+    [[ -n "$app" ]] || continue
+    f="$sdir/etc/apps/$app/local/$conf_name"
+    [[ -f "$f" ]] && printf '%s\n' "$f"
+  done <<< "$app_names"
+
+  # 3. etc/system/local/ (highest precedence)
+  f="$sdir/etc/system/local/$conf_name"
+  [[ -f "$f" ]] && printf '%s\n' "$f"
+}
+
+# Compiles all active stanzas of inputs.conf or outputs.conf into a single clean
+# file with full-line `# Source file(s): <path>:<line>` headers on top of each stanza.
+compile_splunk_conf() {
+  local sdir="$1" conf_name="$2" out_file="$3" include_disabled="$4" include_builtin="$5"
+  local files=() f
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && files+=("$f")
+  done < <(collect_conf_files "$sdir" "$conf_name" "$include_builtin" "false")
+
+  mkdir -p "$(dirname "$out_file")"
+  if (( ${#files[@]} == 0 )); then
+    cat > "$out_file" <<EOF
+# ==============================================================================
+# Compiled ACTIVE ${conf_name}
+# Source Splunk : ${sdir}
+# Generated at  : $(date '+%Y-%m-%d %H:%M:%S')
+# Active stanzas: 0 (no custom/local ${conf_name} files found)
+# ==============================================================================
+EOF
+    return 0
+  fi
+
+  awk -v sdir="$sdir" \
+      -v conf_name="$conf_name" \
+      -v inc_dis="$include_disabled" \
+      -v gen_ts="$(date '+%Y-%m-%d %H:%M:%S')" '
+    function trim(s) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+      return s
+    }
+    function is_disabled_val(v, lv) {
+      lv = tolower(trim(v))
+      return (lv == "1" || lv == "true" || lv == "t" || lv == "yes" || lv == "y")
+    }
+    function add_src(st, loc,   idx, k) {
+      k = st SUBSEP loc
+      if (!(k in src_seen)) {
+        src_seen[k] = 1
+        src_cnt[st]++
+        src_list[st, src_cnt[st]] = loc
+      }
+    }
+    function process_logical(line, line_no,   st, eq, k, v, key_id) {
+      line = trim(line)
+      if (line == "" || substr(line, 1, 1) == "#") return
+
+      if (line ~ /^\[.*\]$/) {
+        st = substr(line, 2, length(line) - 2)
+        cur_stanza = st
+        if (!(st in st_seen)) {
+          st_seen[st] = 1
+          st_order[++st_total] = st
+        }
+        add_src(st, FILENAME ":" line_no)
+        return
+      }
+
+      if (cur_stanza == "") return
+      eq = index(line, "=")
+      if (eq > 0) {
+        k = trim(substr(line, 1, eq - 1))
+        v = trim(substr(line, eq + 1))
+        if (k == "") return
+        key_id = cur_stanza SUBSEP k
+        if (!(key_id in kv_seen)) {
+          kv_seen[key_id] = 1
+          k_cnt[cur_stanza]++
+          k_order[cur_stanza, k_cnt[cur_stanza]] = k
+        }
+        kv[key_id] = v
+        kv_src[key_id] = FILENAME ":" line_no
+      }
+    }
+    FNR == 1 {
+      if (cont != "") {
+        process_logical(cont, cont_line)
+        cont = ""
+      }
+      cur_stanza = ""
+    }
+    {
+      sub(/\r$/, "", $0)
+      if (cont == "") {
+        if ($0 ~ /\\$/) {
+          cont = substr($0, 1, length($0) - 1)
+          cont_line = FNR
+          next
+        }
+        process_logical($0, FNR)
+      } else {
+        if ($0 ~ /\\$/) {
+          cont = cont substr($0, 1, length($0) - 1)
+          next
+        }
+        cont = cont $0
+        process_logical(cont, cont_line)
+        cont = ""
+      }
+    }
+    END {
+      if (cont != "") {
+        process_logical(cont, cont_line)
+        cont = ""
+      }
+
+      active_n = 0
+      disabled_n = 0
+      for (i = 1; i <= st_total; i++) {
+        st = st_order[i]
+        dis_key = st SUBSEP "disabled"
+        if ((dis_key in kv) && is_disabled_val(kv[dis_key])) {
+          st_is_dis[st] = 1
+          disabled_n++
+        } else {
+          st_is_dis[st] = 0
+          active_n++
+        }
+      }
+
+      print "# =============================================================================="
+      print "# Compiled ACTIVE " conf_name
+      print "# Source Splunk : " sdir
+      print "# Generated at  : " gen_ts
+      print "# Active stanzas: " active_n " (disabled stanzas found: " disabled_n ")"
+      print "# Note: Provenance comments are kept on full comment lines so this file is"
+      print "#       valid drop-in Splunk INI syntax ready to split across MLF instances."
+      print "# =============================================================================="
+      print ""
+
+      for (i = 1; i <= st_total; i++) {
+        st = st_order[i]
+        if (st_is_dis[st] && inc_dis != "true") continue
+
+        print "# ------------------------------------------------------------------------------"
+        if (st_is_dis[st]) {
+          print "# [DISABLED STANZA] Found in:"
+        } else {
+          print "# Found in:"
+        }
+        for (s = 1; s <= src_cnt[st]; s++) {
+          suffix = (s > 1) ? " (override)" : ""
+          print "#   - " src_list[st, s] suffix
+        }
+        print "# ------------------------------------------------------------------------------"
+
+        prefix = (st_is_dis[st]) ? "# " : ""
+        print prefix "[" st "]"
+        for (j = 1; j <= k_cnt[st]; j++) {
+          k = k_order[st, j]
+          print prefix k " = " kv[st SUBSEP k]
+        }
+        print ""
+      }
+    }
+  ' "${files[@]}" > "$out_file"
+}
+
+# ==============================================================================
+# COMMAND: compile (compile active inputs.conf & outputs.conf with provenance)
+# ==============================================================================
+cmd_compile() {
+  local inst_name=""
+  local src_override=""
+  local out_dir=""
+  local include_disabled="false"
+  local include_builtin="false"
+
+  if [[ $# -gt 0 && "$1" != -* ]]; then
+    inst_name="$1"
+    shift
+  fi
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -s|--source)       src_override="${2:-}"; shift 2 ;;
+      -o|--output-dir)   out_dir="${2:-}"; shift 2 ;;
+      --mlf-home)        set_mlf_home "${2:-}"; shift 2 ;;
+      --include-disabled) include_disabled="true"; shift ;;
+      --include-builtin)  include_builtin="true"; shift ;;
+      -h|--help)         usage; exit 0 ;;
+      *)                 die "Unknown option for compile: $1" ;;
+    esac
+  done
+
+  local target_dir="" label="main"
+  if [[ -n "$src_override" ]]; then
+    target_dir="$(normalize_path "$src_override")"
+    label="$(basename "$target_dir")"
+  elif [[ -n "$inst_name" ]]; then
+    local reg_line
+    reg_line="$(registry_get "$inst_name")"
+    if [[ -n "$reg_line" ]]; then
+      target_dir="$(printf '%s' "$reg_line" | awk -F'|' '{print $2}')"
+    else
+      target_dir="${INSTANCES_DIR}/${inst_name}"
+    fi
+    label="$inst_name"
+  else
+    target_dir="$(resolve_source_dir "" "")"
+    label="main"
+  fi
+
+  [[ -d "$target_dir/etc" ]] || die "Splunk etc/ directory not found at: $target_dir"
+
+  if [[ -z "$out_dir" ]]; then
+    out_dir="${MLF_HOME}/compiled/${label}-$(date '+%Y%m%d-%H%M%S')"
+  fi
+  out_dir="$(normalize_path "$out_dir")"
+  mkdir -p "$out_dir"
+
+  log "Compiling ACTIVE inputs.conf and outputs.conf from: $target_dir"
+  compile_splunk_conf "$target_dir" "inputs.conf"  "$out_dir/inputs.conf"  "$include_disabled" "$include_builtin"
+  compile_splunk_conf "$target_dir" "outputs.conf" "$out_dir/outputs.conf" "$include_disabled" "$include_builtin"
+
+  local in_active out_active
+  in_active="$(awk '/^# Active stanzas:/{print $4; exit}' "$out_dir/inputs.conf")"
+  out_active="$(awk '/^# Active stanzas:/{print $4; exit}' "$out_dir/outputs.conf")"
+
+  log "Compiled successfully!"
+  log "  inputs.conf  : ${out_dir}/inputs.conf (${in_active:-0} active stanza(s))"
+  log "  outputs.conf : ${out_dir}/outputs.conf (${out_active:-0} active stanza(s))"
+  log "Use these files to split stanzas cleanly across your Splunk MLF tenant instances,"
+  log "then run 'sudo splunkmlf check-conflicts' to verify zero port or input overlaps."
+}
+
+# Extract all active ports, inputs, and identities for ONE Splunk instance into records_file:
+#   CATEGORY|KEY|INSTANCE|STANZA|LOCATION
+extract_instance_conflicts() {
+  local inst_label="$1" sdir="$2" out_records="$3"
+  [[ -d "$sdir/etc" ]] || return 0
+
+  # 1. Identity: GUID (etc/instance.cfg)
+  if [[ -f "$sdir/etc/instance.cfg" ]]; then
+    awk -v inst="$inst_label" -v f="$sdir/etc/instance.cfg" '
+      /^[[:space:]]*guid[[:space:]]*=/ {
+        sub(/^[^=]*=[[:space:]]*/, "", $0)
+        gsub(/[[:space:]\r]+$/, "", $0)
+        if ($0 != "") printf "IDENTITY|GUID:%s|%s|[general]|%s:%d\n", $0, inst, f, NR
+        exit
+      }
+    ' "$sdir/etc/instance.cfg" >> "$out_records"
+  fi
+
+  # 2. Identity: serverName (server.conf across app locals + system/local)
+  local srv_files=() f
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && srv_files+=("$f")
+  done < <(collect_conf_files "$sdir" "server.conf" "false" "false")
+
+  if (( ${#srv_files[@]} > 0 )); then
+    awk -v inst="$inst_label" '
+      function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+      FNR == 1 { st = "" }
+      {
+        sub(/\r$/, "", $0)
+        line = trim($0)
+        if (line == "" || substr(line, 1, 1) == "#") next
+        if (line ~ /^\[.*\]$/) { st = substr(line, 2, length(line) - 2); next }
+        eq = index(line, "=")
+        if (eq > 0) {
+          k = trim(substr(line, 1, eq - 1))
+          v = trim(substr(line, eq + 1))
+          if (st == "general" && k == "serverName") { sname = v; sname_loc = FILENAME ":" FNR }
+          if (st == "kvstore" && k == "disabled")   { kv_dis = tolower(v); kv_dis_loc = FILENAME ":" FNR }
+          if (st == "kvstore" && k == "port")       { kv_port = v; kv_port_loc = FILENAME ":" FNR }
+        }
+      }
+      END {
+        if (sname != "") printf "IDENTITY|serverName:%s|%s|[general]|%s\n", sname, inst, sname_loc
+        if (kv_dis != "true" && kv_dis != "1" && kv_dis != "yes") {
+          p = (kv_port != "") ? kv_port : "8191"
+          loc = (kv_port_loc != "") ? kv_port_loc : "<default server.conf [kvstore] port=8191>"
+          printf "PORT|TCP:%s|%s|kvstore ([kvstore])|%s\n", p, inst, loc
+        }
+      }
+    ' "${srv_files[@]}" >> "$out_records"
+  else
+    printf 'PORT|TCP:8191|%s|kvstore ([kvstore])|<default server.conf [kvstore] port=8191>\n' "$inst_label" >> "$out_records"
+  fi
+
+  # 3. Core Web/Mgmt Ports (web.conf)
+  local web_files=()
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && web_files+=("$f")
+  done < <(collect_conf_files "$sdir" "web.conf" "false" "false")
+
+  if (( ${#web_files[@]} > 0 )); then
+    awk -v inst="$inst_label" '
+      function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+      FNR == 1 { st = "" }
+      {
+        sub(/\r$/, "", $0)
+        line = trim($0)
+        if (line == "" || substr(line, 1, 1) == "#") next
+        if (line ~ /^\[.*\]$/) { st = substr(line, 2, length(line) - 2); next }
+        eq = index(line, "=")
+        if (eq > 0 && st == "settings") {
+          k = trim(substr(line, 1, eq - 1))
+          v = trim(substr(line, eq + 1))
+          if (k == "mgmtHostPort")   { mgmt = v; mgmt_loc = FILENAME ":" FNR }
+          if (k == "startwebserver") { web_on = tolower(v) }
+          if (k == "httpport")       { web_p = v; web_loc = FILENAME ":" FNR }
+          if (k == "appServerPorts") { app_p = v; app_loc = FILENAME ":" FNR }
+        }
+      }
+      END {
+        # mgmtHostPort (default 8089)
+        mp = "8089"
+        if (mgmt != "") {
+          n = split(mgmt, a, ":")
+          mp = a[n]
+        }
+        mloc = (mgmt_loc != "") ? mgmt_loc : "<default web.conf [settings] mgmtHostPort=8089>"
+        printf "PORT|TCP:%s|%s|mgmtHostPort ([settings])|%s\n", mp, inst, mloc
+
+        # Splunk Web & AppServer (enabled by default unless startwebserver=0/false)
+        if (web_on != "0" && web_on != "false" && web_on != "no") {
+          wp = (web_p != "") ? web_p : "8000"
+          wloc = (web_loc != "") ? web_loc : "<default web.conf [settings] httpport=8000>"
+          printf "PORT|TCP:%s|%s|httpport ([settings])|%s\n", wp, inst, wloc
+
+          ap = (app_p != "") ? app_p : "8065"
+          if (ap != "0") {
+            aloc = (app_loc != "") ? app_loc : "<default web.conf [settings] appServerPorts=8065>"
+            printf "PORT|TCP:%s|%s|appServerPorts ([settings])|%s\n", ap, inst, aloc
+          }
+        }
+      }
+    ' "${web_files[@]}" >> "$out_records"
+  else
+    printf 'PORT|TCP:8089|%s|mgmtHostPort ([settings])|<default web.conf [settings] mgmtHostPort=8089>\n' "$inst_label" >> "$out_records"
+    printf 'PORT|TCP:8000|%s|httpport ([settings])|<default web.conf [settings] httpport=8000>\n' "$inst_label" >> "$out_records"
+    printf 'PORT|TCP:8065|%s|appServerPorts ([settings])|<default web.conf [settings] appServerPorts=8065>\n' "$inst_label" >> "$out_records"
+  fi
+
+  # 4. Active inputs.conf Listeners & Data Inputs
+  local in_files=()
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && in_files+=("$f")
+  done < <(collect_conf_files "$sdir" "inputs.conf" "false" "true")
+
+  if (( ${#in_files[@]} > 0 )); then
+    awk -v inst="$inst_label" '
+      function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+      function is_disabled_val(v, lv) {
+        lv = tolower(trim(v))
+        return (lv == "1" || lv == "true" || lv == "t" || lv == "yes" || lv == "y")
+      }
+      function extract_port(stanza_body,   rest, n, parts, p) {
+        rest = stanza_body
+        sub(/^[^:]+:\/\//, "", rest)
+        n = split(rest, parts, ":")
+        p = parts[n]
+        gsub(/[^0-9]/, "", p)
+        return p
+      }
+      function process_logical(line, line_no,   st, eq, k, v, key_id) {
+        line = trim(line)
+        if (line == "" || substr(line, 1, 1) == "#") return
+        if (line ~ /^\[.*\]$/) {
+          st = substr(line, 2, length(line) - 2)
+          cur_stanza = st
+          if (!(st in st_seen)) {
+            st_seen[st] = 1
+            st_order[++st_total] = st
+          }
+          st_loc[st] = FILENAME ":" line_no
+          return
+        }
+        if (cur_stanza == "") return
+        eq = index(line, "=")
+        if (eq > 0) {
+          k = trim(substr(line, 1, eq - 1))
+          v = trim(substr(line, eq + 1))
+          key_id = cur_stanza SUBSEP k
+          kv[key_id] = v
+          kv_loc[key_id] = FILENAME ":" line_no
+        }
+      }
+      FNR == 1 {
+        if (cont != "") { process_logical(cont, cont_line); cont = "" }
+        cur_stanza = ""
+      }
+      {
+        sub(/\r$/, "", $0)
+        if (cont == "") {
+          if ($0 ~ /\\$/) { cont = substr($0, 1, length($0) - 1); cont_line = FNR; next }
+          process_logical($0, FNR)
+        } else {
+          if ($0 ~ /\\$/) { cont = cont substr($0, 1, length($0) - 1); next }
+          cont = cont $0
+          process_logical(cont, cont_line)
+          cont = ""
+        }
+      }
+      END {
+        if (cont != "") { process_logical(cont, cont_line); cont = "" }
+        for (i = 1; i <= st_total; i++) {
+          st = st_order[i]
+          if (st == "default") continue
+          dis_key = st SUBSEP "disabled"
+          if ((dis_key in kv) && is_disabled_val(kv[dis_key])) continue
+
+          loc = st_loc[st]
+          # HEC global listener [http]
+          if (st == "http") {
+            # If disabled was never set anywhere, Splunk default for [http] is disabled=1
+            if (!(dis_key in kv)) continue
+            hp = ((st SUBSEP "port") in kv) ? kv[st SUBSEP "port"] : "8088"
+            hloc = ((st SUBSEP "port") in kv_loc && kv_loc[st SUBSEP "port"] !~ /\/default\/inputs\.conf:/) ? kv_loc[st SUBSEP "port"] : loc
+            printf "PORT|TCP:%s|%s|[http] (HEC)|%s\n", hp, inst, hloc
+            continue
+          }
+
+          # Network port listeners
+          if (st ~ /^(splunktcp|splunktcp-ssl|tcp|tcp-ssl):\/\//) {
+            p = extract_port(st)
+            if (p != "") printf "PORT|TCP:%s|%s|[%s]|%s\n", p, inst, st, loc
+            continue
+          }
+          if (st ~ /^udp:\/\//) {
+            p = extract_port(st)
+            if (p != "") printf "PORT|UDP:%s|%s|[%s]|%s\n", p, inst, st, loc
+            continue
+          }
+
+          # Active data inputs (monitors, scripts, HEC tokens, modular inputs)
+          if (index(st, "://") > 0) {
+            # Skip instance-local $SPLUNK_HOME / $SPLUNK_DB monitors
+            if (st ~ /\$SPLUNK_HOME|\$SPLUNK_DB/) continue
+            printf "INPUT|%s|%s|[%s]|%s\n", st, inst, st, loc
+          }
+        }
+      }
+    ' "${in_files[@]}" >> "$out_records"
+  fi
+}
+
+# Runs cross-instance conflict scan across main Splunk + all registered tenants.
+# Args: <main_src_override> <quiet_if_clean: true|false>
+# Returns 0 if clean, 2 if conflicts detected.
+run_conflict_check() {
+  local main_override="${1:-}" quiet_clean="${2:-false}"
+  local base_src records_file
+  base_src="$(resolve_source_dir "$main_override" "")"
+
+  records_file="$(mktemp /tmp/splunkmlf_conflicts.XXXXXX)"
+
+  local scanned=0
+  if [[ -d "$base_src/etc" ]]; then
+    extract_instance_conflicts "main" "$base_src" "$records_file"
+    scanned=$((scanned + 1))
+  fi
+
+  local inst_name reg_line inst_dir
+  while IFS= read -r inst_name; do
+    [[ -n "$inst_name" ]] || continue
+    reg_line="$(registry_get "$inst_name")"
+    if [[ -n "$reg_line" ]]; then
+      inst_dir="$(printf '%s' "$reg_line" | awk -F'|' '{print $2}')"
+    else
+      inst_dir="${INSTANCES_DIR}/${inst_name}"
+    fi
+    [[ -d "$inst_dir/etc" ]] || continue
+    extract_instance_conflicts "$inst_name" "$inst_dir" "$records_file"
+    scanned=$((scanned + 1))
+  done <<< "$(list_all_instance_names)"
+
+  if (( scanned == 0 )); then
+    rm -f "$records_file"
+    warn "No Splunk instances found to check."
+    return 0
+  fi
+
+  local report
+  report="$(awk -F'|' '
+    {
+      cat = $1; key = $2; inst = $3; st = $4; loc = $5
+      g = cat SUBSEP key
+      if (!(g in g_seen)) {
+        g_seen[g] = 1
+        g_order[++g_total] = g
+        g_cat[g] = cat
+        g_key[g] = key
+      }
+      cnt[g]++
+      rec_inst[g, cnt[g]] = inst
+      rec_st[g, cnt[g]]   = st
+      rec_loc[g, cnt[g]]  = loc
+      ik = g SUBSEP inst
+      if (!(ik in inst_seen)) {
+        inst_seen[ik] = 1
+        uniq_inst[g]++
+      }
+    }
+    END {
+      port_c = 0; input_c = 0; id_c = 0
+      for (i = 1; i <= g_total; i++) {
+        g = g_order[i]
+        cat = g_cat[g]
+        key = g_key[g]
+
+        # Conflict if 2+ distinct instances collide, OR if 2+ definitions in same
+        # instance bind the exact same PORT
+        is_conflict = 0
+        if (uniq_inst[g] > 1) {
+          is_conflict = 1
+        } else if (cat == "PORT" && cnt[g] > 1) {
+          is_conflict = 1
+        }
+        if (!is_conflict) continue
+
+        if (cat == "PORT") {
+          port_c++
+          printf "[PORT CONFLICT] %s (%d conflicting definitions across %d instance(s))\n", key, cnt[g], uniq_inst[g]
+        } else if (cat == "INPUT") {
+          input_c++
+          printf "[DUPLICATE INPUT] %s (%d instances ingesting the same active input)\n", key, uniq_inst[g]
+        } else {
+          id_c++
+          printf "[IDENTITY CONFLICT] %s (%d instances share the same identity)\n", key, uniq_inst[g]
+        }
+
+        for (j = 1; j <= cnt[g]; j++) {
+          printf "  - [%-14s] %-34s -> %s\n", rec_inst[g, j], rec_st[g, j], rec_loc[g, j]
+        }
+        printf "\n"
+      }
+
+      total_c = port_c + input_c + id_c
+      printf "SUMMARY|%d|%d|%d|%d\n", total_c, port_c, input_c, id_c
+    }
+  ' "$records_file")"
+  rm -f "$records_file"
+
+  local summary_line total_c port_c input_c id_c body
+  summary_line="$(printf '%s\n' "$report" | tail -n 1)"
+  IFS='|' read -r _ total_c port_c input_c id_c <<< "$summary_line"
+  body="$(printf '%s\n' "$report" | sed '$d')"
+
+  if (( total_c > 0 )); then
+    warn "============================================================"
+    warn "CONFLICT CHECK FAILED ($scanned instance(s) scanned, including [main])"
+    warn "Port conflicts: $port_c | Duplicate inputs: $input_c | Identity conflicts: $id_c"
+    warn "============================================================"
+    printf '%s\n' "$body" >&2
+    return 2
+  else
+    if [[ "$quiet_clean" != "true" ]]; then
+      log "Conflict check PASSED ($scanned instance(s) scanned, including [main]): 0 port, input, or identity conflicts."
+    fi
+    return 0
+  fi
+}
+
+# ==============================================================================
+# COMMAND: check-conflicts
+# ==============================================================================
+cmd_check_conflicts() {
+  local src_override=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -s|--source) src_override="${2:-}"; shift 2 ;;
+      --mlf-home)  set_mlf_home "${2:-}"; shift 2 ;;
+      -h|--help)   usage; exit 0 ;;
+      *)           die "Unknown option for check-conflicts: $1" ;;
+    esac
+  done
+
+  run_conflict_check "$src_override" "false"
+}
+
+# ==============================================================================
 # MAIN DISPATCH
 # ==============================================================================
 if [[ $# -eq 0 ]]; then
@@ -1400,13 +2038,15 @@ CMD="$1"
 shift
 
 case "$CMD" in
-  provision|create|deploy|clone)   cmd_provision_or_update "false" "$@" ;;
-  update|sync|upgrade)             cmd_provision_or_update "true" "$@" ;;
-  update-all|sync-all|upgrade-all) cmd_update_all "$@" ;;
-  deprovision|delete|remove)       cmd_deprovision "$@" ;;
-  status|list)                     cmd_status "$@" ;;
-  config)                          cmd_config "$@" ;;
-  version|-v|--version)            printf 'Splunk Multi Level Forwarder (Splunk MLF) v%s\n' "$MLF_VERSION" ;;
-  -h|--help|help)                  usage ;;
-  *)                               die "Unknown command: '$CMD' (run 'splunkmlf --help' for usage)" ;;
+  provision|create|deploy|clone)     cmd_provision_or_update "false" "$@" ;;
+  update|sync|upgrade)               cmd_provision_or_update "true" "$@" ;;
+  update-all|sync-all|upgrade-all)   cmd_update_all "$@" ;;
+  deprovision|delete|remove)         cmd_deprovision "$@" ;;
+  compile|compile-config|merge-config) cmd_compile "$@" ;;
+  check-conflicts|conflicts|check)   cmd_check_conflicts "$@" ;;
+  status|list)                       cmd_status "$@" ;;
+  config)                            cmd_config "$@" ;;
+  version|-v|--version)              printf 'Splunk Multi Level Forwarder (Splunk MLF) v%s\n' "$MLF_VERSION" ;;
+  -h|--help|help)                    usage ;;
+  *)                                 die "Unknown command: '$CMD' (run 'splunkmlf --help' for usage)" ;;
 esac
