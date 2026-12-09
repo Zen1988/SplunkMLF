@@ -40,9 +40,9 @@ Prerequisites: `rsync` (`sudo dnf install -y rsync` or `sudo yum install -y rsyn
 ### Option 1: Download Release Package (No `git` required)
 
 ```bash
-curl -LO https://github.com/Zen1988/SplunkMLF/releases/latest/download/splunkmlf-v1.4.0.tar.gz
-tar -xzf splunkmlf-v1.4.0.tar.gz
-cd splunkmlf-v1.4.0
+curl -LO https://github.com/Zen1988/SplunkMLF/releases/latest/download/splunkmlf-v1.4.1.tar.gz
+tar -xzf splunkmlf-v1.4.1.tar.gz
+cd splunkmlf-v1.4.1
 sudo ./install.sh
 ```
 

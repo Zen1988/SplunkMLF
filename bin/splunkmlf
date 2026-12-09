@@ -28,7 +28,7 @@
 
 set -euo pipefail
 
-MLF_VERSION="1.4.0"
+MLF_VERSION="1.4.1"
 
 # ------------------------------- Defaults -------------------------------------
 MLF_HOME="${MLF_HOME:-/opt/SplunkMLF}"
@@ -752,7 +752,7 @@ User=${user}
 Group=${group}
 Environment=SPLUNK_HOME=${dst}
 Environment=SPLUNK_DB=${dst}/var/lib/splunk
-PIDFile=${dst}/var/run/splunk/splunkd.pid
+GuessMainPID=no
 ExecStart=${dst}/bin/splunk start --accept-license --answer-yes --no-prompt
 ExecStop=${dst}/bin/splunk stop
 ExecReload=${dst}/bin/splunk restart
@@ -1137,7 +1137,7 @@ cmd_provision_or_update() {
     local launch_conf="$dst_dir/etc/splunk-launch.conf"
     set_kv_value "$launch_conf" "SPLUNK_HOME" "$dst_dir"
     set_kv_value "$launch_conf" "SPLUNK_DB" "$dst_dir/var/lib/splunk"
-    set_kv_value "$launch_conf" "SPLUNK_SERVER_NAME" "$service_name"
+    set_kv_value "$launch_conf" "SPLUNK_SERVER_NAME" "Splunkd"
     set_kv_value "$launch_conf" "SPLUNK_OS_USER" "$splunk_user"
 
     local server_conf="$dst_dir/etc/system/local/server.conf"
@@ -1171,15 +1171,33 @@ cmd_provision_or_update() {
     fi
   fi
 
-  # Ownership & SELinux (RHEL)
+  # Ownership, Parent Traversal, & SELinux (RHEL)
   if [[ "$(id -u)" -eq 0 ]]; then
+    # Ensure parent directories are traversable by SPLUNK_USER (guards against CIS umask 0027/0077)
+    local pdir
+    pdir="$(dirname "$dst_dir")"
+    for pdir in "$pdir" "$(dirname "$pdir")"; do
+      if [[ -d "$pdir" && "$pdir" != "/" && "$pdir" != "/mnt" && "$pdir" != "/opt" ]]; then
+        chmod a+rx "$pdir" 2>/dev/null || true
+      fi
+    done
+
     log "Setting ownership to ${splunk_user}:${splunk_group} on $dst_dir..."
     chown -R "${splunk_user}:${splunk_group}" "$dst_dir"
 
+    # On RHEL custom mounts (e.g., /mnt/...), default context is mnt_t which blocks
+    # systemd (init_t) from executing bin/splunk (status=203/EXEC). Label bin/ as bin_t.
     if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
-      if command -v restorecon >/dev/null 2>&1; then
-        log "SELinux is enabled; restoring file contexts on $dst_dir..."
-        restorecon -RF "$dst_dir" || warn "restorecon returned non-zero; verify SELinux contexts manually if needed."
+      log "SELinux is enabled; ensuring bin_t context on ${dst_dir}/bin for systemd execution..."
+      if command -v semanage >/dev/null 2>&1; then
+        semanage fcontext -a -t bin_t "${dst_dir}/bin(/.*)?" 2>/dev/null \
+          || semanage fcontext -m -t bin_t "${dst_dir}/bin(/.*)?" 2>/dev/null || true
+        if command -v restorecon >/dev/null 2>&1; then
+          restorecon -RF "${dst_dir}/bin" || true
+        fi
+      fi
+      if command -v chcon >/dev/null 2>&1; then
+        chcon -R -t bin_t "${dst_dir}/bin" || warn "chcon failed on ${dst_dir}/bin; check SELinux contexts if systemd returns 203/EXEC."
       fi
     fi
   fi
@@ -2131,15 +2149,31 @@ run_conflict_check() {
         cat = g_cat[g]
         key = g_key[g]
 
-        # Conflict if 2+ distinct instances collide, OR 2+ definitions in same
-        # instance bind the same PORT, OR any tenant has a PATHLEAK
+        # Conflict if:
+        #   - PATHLEAK on any tenant
+        #   - 2+ distinct instances collide on same PORT / INPUT / IDENTITY
+        #   - Same instance binds same PORT with 2+ different schemes/services
+        #     (allows valid same-scheme remote-IP filters like [splunktcp://9997] + [splunktcp://10.x.x.x:9997])
         is_conflict = 0
         if (cat == "PATHLEAK") {
           is_conflict = 1
         } else if (uniq_inst[g] > 1) {
           is_conflict = 1
         } else if (cat == "PORT" && cnt[g] > 1) {
-          is_conflict = 1
+          delete schemes
+          scheme_cnt = 0
+          for (j = 1; j <= cnt[g]; j++) {
+            sc = rec_st[g, j]
+            if (sc ~ /^\[[^:]+:\/\//) {
+              sub(/^\[/, "", sc)
+              sub(/:\/\/.*/, "", sc)
+            }
+            if (!(sc in schemes)) {
+              schemes[sc] = 1
+              scheme_cnt++
+            }
+          }
+          if (scheme_cnt > 1) is_conflict = 1
         }
         if (!is_conflict) continue
 
