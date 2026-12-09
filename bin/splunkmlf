@@ -28,7 +28,7 @@
 
 set -euo pipefail
 
-MLF_VERSION="1.3.0"
+MLF_VERSION="1.4.0"
 
 # ------------------------------- Defaults -------------------------------------
 MLF_HOME="${MLF_HOME:-/opt/SplunkMLF}"
@@ -96,9 +96,13 @@ Commands:
                               Aliases: compile-config, merge-config
   check-conflicts [opts]      Scan main Splunk + ALL tenant instances for
                               conflicting listener ports, duplicate active
-                              inputs, and duplicate GUID/serverName, pointing
-                              to exact file paths and line numbers.
+                              inputs, duplicate GUID/serverName, and tenant
+                              path leaks ($SPLUNK_HOME or main path refs),
+                              pointing to exact file paths and line numbers.
                               Aliases: conflicts, check
+  exec <name> <args...>       Run a tenant's bin/splunk CLI with isolated
+                              SPLUNK_HOME and SPLUNK_DB (ignores shell env).
+                              Example: sudo splunkmlf exec splunk_app1 status
   status                      List main Splunk and all registered tenants with
                               version, patch status (OK/OUTDATED), GUID, ports,
                               and systemd service state.
@@ -124,6 +128,8 @@ Provision / Update Options:
       --kvstore-port PORT     KV Store port (default: auto-allocated)
       --disable-kvstore       Disable KV Store on newly provisioned instance
       --enable-web            Enable Splunk Web UI on newly provisioned instance
+      --keep-splunk-home-vars Do NOT expand $SPLUNK_HOME / $SPLUNK_DB to actual
+                              tenant path in copied .conf files during provision
       --cpu-quota PCT         systemd CPUQuota for this tenant (e.g., 400%)
       --memory-max SIZE       systemd MemoryMax for this tenant (e.g., 8G)
       --no-systemd            Skip creating/managing systemd unit file
@@ -745,6 +751,7 @@ RemainAfterExit=no
 User=${user}
 Group=${group}
 Environment=SPLUNK_HOME=${dst}
+Environment=SPLUNK_DB=${dst}/var/lib/splunk
 PIDFile=${dst}/var/run/splunk/splunkd.pid
 ExecStart=${dst}/bin/splunk start --accept-license --answer-yes --no-prompt
 ExecStop=${dst}/bin/splunk stop
@@ -774,6 +781,113 @@ EOF
   log "Systemd unit created. Enable at boot: sudo systemctl enable ${svc}.service"
 }
 
+# Rewrites $SPLUNK_HOME, ${SPLUNK_HOME}, $SPLUNK_DB, ${SPLUNK_DB}, and hardcoded
+# <src_dir> references to the tenant's actual <dst_dir> path across tenant .conf
+# files so blacklists, monitors, certs, and scripts never touch the main instance.
+# Args: <src_dir> <dst_dir> <scope: all|custom_defaults> <expand_vars: true|false>
+rewrite_tenant_paths() {
+  local src="$1" dst="$2" scope="${3:-all}" expand_vars="${4:-true}"
+  local dst_db="${dst}/var/lib/splunk"
+  local files=() f app_dir app_name
+
+  if [[ "$scope" == "all" ]]; then
+    [[ -f "$dst/etc/splunk-launch.conf" ]] && files+=("$dst/etc/splunk-launch.conf")
+    if [[ -d "$dst/etc/system/local" ]]; then
+      while IFS= read -r f; do
+        [[ -n "$f" ]] && files+=("$f")
+      done < <(find "$dst/etc/system/local" -maxdepth 1 -type f -name '*.conf' 2>/dev/null | LC_ALL=C sort)
+    fi
+    if [[ -d "$dst/etc/apps" ]]; then
+      for app_dir in "$dst"/etc/apps/*; do
+        [[ -d "$app_dir/local" ]] || continue
+        while IFS= read -r f; do
+          [[ -n "$f" ]] && files+=("$f")
+        done < <(find "$app_dir/local" -maxdepth 1 -type f -name '*.conf' 2>/dev/null | LC_ALL=C sort)
+      done
+    fi
+  fi
+
+  # Non-builtin custom apps' default/*.conf (rewritten on both provision and update)
+  if [[ -d "$dst/etc/apps" ]]; then
+    for app_dir in "$dst"/etc/apps/*; do
+      [[ -d "$app_dir/default" ]] || continue
+      app_name="$(basename "$app_dir")"
+      is_builtin_splunk_app "$app_name" && continue
+      while IFS= read -r f; do
+        [[ -n "$f" ]] && files+=("$f")
+      done < <(find "$app_dir/default" -maxdepth 1 -type f -name '*.conf' 2>/dev/null | LC_ALL=C sort)
+    done
+  fi
+
+  (( ${#files[@]} > 0 )) || return 0
+
+  local updated_cnt=0 tmp_file
+  for f in "${files[@]}"; do
+    tmp_file="$(mktemp "${f}.mlfpath.XXXXXX")"
+    if awk -v src="$src" -v dst="$dst" -v dst_db="$dst_db" -v exp_vars="$expand_vars" '
+      function replace_token(str, tok, repl,   out, pos, tlen, nextc) {
+        out = ""
+        tlen = length(tok)
+        while ((pos = index(str, tok)) > 0) {
+          nextc = substr(str, pos + tlen, 1)
+          if (nextc !~ /[A-Za-z0-9_]/) {
+            out = out substr(str, 1, pos - 1) repl
+            str = substr(str, pos + tlen)
+          } else {
+            out = out substr(str, 1, pos + tlen - 1)
+            str = substr(str, pos + tlen)
+          }
+        }
+        return out str
+      }
+      function replace_exact_path(str, oldp, newp,   out, pos, plen, nextc) {
+        if (oldp == "" || oldp == newp) return str
+        out = ""
+        plen = length(oldp)
+        while ((pos = index(str, oldp)) > 0) {
+          nextc = substr(str, pos + plen, 1)
+          if (nextc == "" || nextc == "/" || nextc ~ /[[:space:]"'\'',\])};]/) {
+            out = out substr(str, 1, pos - 1) newp
+            str = substr(str, pos + plen)
+          } else {
+            out = out substr(str, 1, pos + plen - 1)
+            str = substr(str, pos + plen)
+          }
+        }
+        return out str
+      }
+      BEGIN { changed = 0 }
+      {
+        orig = $0
+        line = $0
+        if (line !~ /^[[:space:]]*#/) {
+          if (exp_vars == "true") {
+            gsub(/\$\{SPLUNK_HOME\}/, dst, line)
+            line = replace_token(line, "$SPLUNK_HOME", dst)
+            gsub(/\$\{SPLUNK_DB\}/, dst_db, line)
+            line = replace_token(line, "$SPLUNK_DB", dst_db)
+          }
+          line = replace_exact_path(line, src, dst)
+        }
+        if (line != orig) changed = 1
+        print line
+      }
+      END { exit (changed ? 0 : 10) }
+    ' "$f" > "$tmp_file"; then
+      chmod --reference="$f" "$tmp_file" 2>/dev/null || true
+      mv -f "$tmp_file" "$f"
+      updated_cnt=$((updated_cnt + 1))
+      log "  Rewrote paths -> ${dst} in ${f}"
+    else
+      rm -f "$tmp_file"
+    fi
+  done
+
+  if (( updated_cnt > 0 )); then
+    log "Updated path references to '${dst}' in ${updated_cnt} config file(s)."
+  fi
+}
+
 # ==============================================================================
 # COMMAND: provision / update (initial clone OR upgrade/re-sync)
 # ==============================================================================
@@ -795,6 +909,7 @@ cmd_provision_or_update() {
   local kvstore_port=""
   local disable_kvstore="$DEFAULT_DISABLE_KVSTORE"
   local enable_web="$DEFAULT_ENABLE_WEB"
+  local expand_splunk_vars="true"
   local cpu_quota="$SYSTEMD_CPU_QUOTA"
   local mem_max="$SYSTEMD_MEMORY_MAX"
   local manage_systemd="true"
@@ -808,25 +923,26 @@ cmd_provision_or_update() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -s|--source)          src_dir="${2:-}"; shift 2 ;;
-      -t|--target)          dst_dir="${2:-}"; shift 2 ;;
-      -n|--name)            inst_name="${2:-}"; shift 2 ;;
-      --server-name)        server_name="${2:-}"; shift 2 ;;
-      --service-name)       service_name="${2:-}"; shift 2 ;;
-      -u|--user)            splunk_user="${2:-}"; shift 2 ;;
-      -g|--group)           splunk_group="${2:-}"; shift 2 ;;
-      --mlf-home)           set_mlf_home "${2:-}"; shift 2 ;;
-      --backup-dir)         backup_base="${2:-}"; shift 2 ;;
-      --mgmt-port)          mgmt_port="${2:-}"; shift 2 ;;
-      --web-port)           web_port="${2:-}"; shift 2 ;;
-      --appserver-port)     appserver_port="${2:-}"; shift 2 ;;
-      --kvstore-port)       kvstore_port="${2:-}"; shift 2 ;;
-      --disable-kvstore)    disable_kvstore="true"; shift ;;
-      --enable-web)         enable_web="true"; shift ;;
-      --cpu-quota)          cpu_quota="${2:-}"; shift 2 ;;
-      --memory-max)         mem_max="${2:-}"; shift 2 ;;
-      --no-systemd)         manage_systemd="false"; shift ;;
-      --start)              start_mode="always"; shift ;;
+      -s|--source)             src_dir="${2:-}"; shift 2 ;;
+      -t|--target)             dst_dir="${2:-}"; shift 2 ;;
+      -n|--name)               inst_name="${2:-}"; shift 2 ;;
+      --server-name)           server_name="${2:-}"; shift 2 ;;
+      --service-name)          service_name="${2:-}"; shift 2 ;;
+      -u|--user)               splunk_user="${2:-}"; shift 2 ;;
+      -g|--group)              splunk_group="${2:-}"; shift 2 ;;
+      --mlf-home)              set_mlf_home "${2:-}"; shift 2 ;;
+      --backup-dir)            backup_base="${2:-}"; shift 2 ;;
+      --mgmt-port)             mgmt_port="${2:-}"; shift 2 ;;
+      --web-port)              web_port="${2:-}"; shift 2 ;;
+      --appserver-port)        appserver_port="${2:-}"; shift 2 ;;
+      --kvstore-port)          kvstore_port="${2:-}"; shift 2 ;;
+      --disable-kvstore)       disable_kvstore="true"; shift ;;
+      --enable-web)            enable_web="true"; shift ;;
+      --keep-splunk-home-vars) expand_splunk_vars="false"; shift ;;
+      --cpu-quota)             cpu_quota="${2:-}"; shift 2 ;;
+      --memory-max)            mem_max="${2:-}"; shift 2 ;;
+      --no-systemd)            manage_systemd="false"; shift ;;
+      --start)                 start_mode="always"; shift ;;
       --no-start)           start_mode="never"; shift ;;
       --dry-run)            dry_run="true"; shift ;;
       -h|--help)            usage; exit 0 ;;
@@ -990,6 +1106,7 @@ cmd_provision_or_update() {
     rsync "${rsync_opts[@]}" "$src_dir/" "$dst_dir/"
 
     restore_instance_state "$dst_dir" "$LAST_BACKUP_PATH"
+    rewrite_tenant_paths "$src_dir" "$dst_dir" "custom_defaults" "$expand_splunk_vars"
     log "Restore complete. Backup preserved at: $LAST_BACKUP_PATH"
   else
     # ---------------- PROVISION NEW TENANT ----------------
@@ -1013,14 +1130,15 @@ cmd_provision_or_update() {
 
     rm -f "$dst_dir/etc/instance.cfg"
 
+    log "Rewriting \$SPLUNK_HOME / \$SPLUNK_DB and source path references to actual tenant path ($dst_dir)..."
+    rewrite_tenant_paths "$src_dir" "$dst_dir" "all" "$expand_splunk_vars"
+
     log "Configuring tenant identity and ports for '$inst_name'..."
     local launch_conf="$dst_dir/etc/splunk-launch.conf"
     set_kv_value "$launch_conf" "SPLUNK_HOME" "$dst_dir"
+    set_kv_value "$launch_conf" "SPLUNK_DB" "$dst_dir/var/lib/splunk"
     set_kv_value "$launch_conf" "SPLUNK_SERVER_NAME" "$service_name"
     set_kv_value "$launch_conf" "SPLUNK_OS_USER" "$splunk_user"
-    if grep -Eq '^[[:space:]]*SPLUNK_DB[[:space:]]*=' "$launch_conf" 2>/dev/null; then
-      set_kv_value "$launch_conf" "SPLUNK_DB" "$dst_dir/var/lib/splunk"
-    fi
 
     local server_conf="$dst_dir/etc/system/local/server.conf"
     set_ini_value "$server_conf" "general" "serverName" "$server_name"
@@ -1892,6 +2010,62 @@ extract_instance_conflicts() {
   fi
 }
 
+# Scan a tenant's .conf files for leftover hardcoded main-instance paths or
+# unresolved $SPLUNK_HOME variables that could accidentally target [main].
+scan_tenant_path_leaks() {
+  local inst_label="$1" sdir="$2" main_src="$3" out_records="$4"
+  local files=() f app_dir app_name
+
+  [[ -f "$sdir/etc/splunk-launch.conf" ]] && files+=("$sdir/etc/splunk-launch.conf")
+  if [[ -d "$sdir/etc/system/local" ]]; then
+    while IFS= read -r f; do
+      [[ -n "$f" ]] && files+=("$f")
+    done < <(find "$sdir/etc/system/local" -maxdepth 1 -type f -name '*.conf' 2>/dev/null | LC_ALL=C sort)
+  fi
+  if [[ -d "$sdir/etc/apps" ]]; then
+    for app_dir in "$sdir"/etc/apps/*; do
+      [[ -d "$app_dir" ]] || continue
+      if [[ -d "$app_dir/local" ]]; then
+        while IFS= read -r f; do
+          [[ -n "$f" ]] && files+=("$f")
+        done < <(find "$app_dir/local" -maxdepth 1 -type f -name '*.conf' 2>/dev/null | LC_ALL=C sort)
+      fi
+      app_name="$(basename "$app_dir")"
+      if ! is_builtin_splunk_app "$app_name" && [[ -d "$app_dir/default" ]]; then
+        while IFS= read -r f; do
+          [[ -n "$f" ]] && files+=("$f")
+        done < <(find "$app_dir/default" -maxdepth 1 -type f -name '*.conf' 2>/dev/null | LC_ALL=C sort)
+      fi
+    done
+  fi
+
+  (( ${#files[@]} > 0 )) || return 0
+
+  awk -v inst="$inst_label" -v main_src="$main_src" '
+    function has_exact_path(str, oldp,   pos, plen, nextc, rem) {
+      if (oldp == "") return 0
+      plen = length(oldp)
+      rem = str
+      while ((pos = index(rem, oldp)) > 0) {
+        nextc = substr(rem, pos + plen, 1)
+        if (nextc == "" || nextc == "/" || nextc ~ /[[:space:]"'\'',\])};]/) return 1
+        rem = substr(rem, pos + plen)
+      }
+      return 0
+    }
+    {
+      sub(/\r$/, "", $0)
+      if ($0 ~ /^[[:space:]]*#/ || $0 ~ /^[[:space:]]*$/) next
+      if (has_exact_path($0, main_src)) {
+        printf "PATHLEAK|Hardcoded main path (%s) in tenant config|%s|path-leak|%s:%d\n", main_src, inst, FILENAME, FNR
+      }
+      if ($0 ~ /\$\{?SPLUNK_HOME\}?([^A-Za-z0-9_]|$)/) {
+        printf "PATHLEAK|Unresolved $SPLUNK_HOME variable in tenant config|%s|path-leak|%s:%d\n", inst, FILENAME, FNR
+      }
+    }
+  ' "${files[@]}" >> "$out_records"
+}
+
 # Runs cross-instance conflict scan across main Splunk + all registered tenants.
 # Args: <main_src_override> <quiet_if_clean: true|false>
 # Returns 0 if clean, 2 if conflicts detected.
@@ -1919,6 +2093,7 @@ run_conflict_check() {
     fi
     [[ -d "$inst_dir/etc" ]] || continue
     extract_instance_conflicts "$inst_name" "$inst_dir" "$records_file"
+    scan_tenant_path_leaks "$inst_name" "$inst_dir" "$base_src" "$records_file"
     scanned=$((scanned + 1))
   done <<< "$(list_all_instance_names)"
 
@@ -1950,16 +2125,18 @@ run_conflict_check() {
       }
     }
     END {
-      port_c = 0; input_c = 0; id_c = 0
+      port_c = 0; input_c = 0; id_c = 0; path_c = 0
       for (i = 1; i <= g_total; i++) {
         g = g_order[i]
         cat = g_cat[g]
         key = g_key[g]
 
-        # Conflict if 2+ distinct instances collide, OR if 2+ definitions in same
-        # instance bind the exact same PORT
+        # Conflict if 2+ distinct instances collide, OR 2+ definitions in same
+        # instance bind the same PORT, OR any tenant has a PATHLEAK
         is_conflict = 0
-        if (uniq_inst[g] > 1) {
+        if (cat == "PATHLEAK") {
+          is_conflict = 1
+        } else if (uniq_inst[g] > 1) {
           is_conflict = 1
         } else if (cat == "PORT" && cnt[g] > 1) {
           is_conflict = 1
@@ -1972,6 +2149,9 @@ run_conflict_check() {
         } else if (cat == "INPUT") {
           input_c++
           printf "[DUPLICATE INPUT] %s (%d instances ingesting the same active input)\n", key, uniq_inst[g]
+        } else if (cat == "PATHLEAK") {
+          path_c++
+          printf "[PATH LEAK] %s (%d occurrence(s))\n", key, cnt[g]
         } else {
           id_c++
           printf "[IDENTITY CONFLICT] %s (%d instances share the same identity)\n", key, uniq_inst[g]
@@ -1983,27 +2163,27 @@ run_conflict_check() {
         printf "\n"
       }
 
-      total_c = port_c + input_c + id_c
-      printf "SUMMARY|%d|%d|%d|%d\n", total_c, port_c, input_c, id_c
+      total_c = port_c + input_c + id_c + path_c
+      printf "SUMMARY|%d|%d|%d|%d|%d\n", total_c, port_c, input_c, id_c, path_c
     }
   ' "$records_file")"
   rm -f "$records_file"
 
-  local summary_line total_c port_c input_c id_c body
+  local summary_line total_c port_c input_c id_c path_c body
   summary_line="$(printf '%s\n' "$report" | tail -n 1)"
-  IFS='|' read -r _ total_c port_c input_c id_c <<< "$summary_line"
+  IFS='|' read -r _ total_c port_c input_c id_c path_c <<< "$summary_line"
   body="$(printf '%s\n' "$report" | sed '$d')"
 
   if (( total_c > 0 )); then
     warn "============================================================"
     warn "CONFLICT CHECK FAILED ($scanned instance(s) scanned, including [main])"
-    warn "Port conflicts: $port_c | Duplicate inputs: $input_c | Identity conflicts: $id_c"
+    warn "Port: $port_c | Duplicate inputs: $input_c | Identity: $id_c | Path leaks: $path_c"
     warn "============================================================"
     printf '%s\n' "$body" >&2
     return 2
   else
     if [[ "$quiet_clean" != "true" ]]; then
-      log "Conflict check PASSED ($scanned instance(s) scanned, including [main]): 0 port, input, or identity conflicts."
+      log "Conflict check PASSED ($scanned instance(s) scanned, including [main]): 0 port, input, identity, or path-leak conflicts."
     fi
     return 0
   fi
@@ -2027,6 +2207,44 @@ cmd_check_conflicts() {
 }
 
 # ==============================================================================
+# COMMAND: exec (run a tenant's bin/splunk CLI with isolated SPLUNK_HOME)
+# ==============================================================================
+cmd_exec() {
+  local inst_name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --mlf-home) set_mlf_home "${2:-}"; shift 2 ;;
+      -h|--help)  usage; exit 0 ;;
+      *)          inst_name="$1"; shift; break ;;
+    esac
+  done
+
+  [[ -n "$inst_name" ]] || die "Usage: sudo splunkmlf exec <instance_name> <splunk_args...>"
+  validate_instance_name "$inst_name"
+
+  local reg_line inst_dir owner=""
+  reg_line="$(registry_get "$inst_name")"
+  if [[ -n "$reg_line" ]]; then
+    IFS='|' read -r _ inst_dir _ _ owner _ _ <<< "$reg_line"
+  else
+    inst_dir="${INSTANCES_DIR}/${inst_name}"
+  fi
+
+  [[ -x "$inst_dir/bin/splunk" ]] || die "Tenant Splunk binary not found at: $inst_dir/bin/splunk"
+  [[ -n "$owner" ]] || owner="$(stat -c '%U' "$inst_dir" 2>/dev/null || echo 'splunk')"
+
+  if [[ "$(id -un)" == "$owner" ]]; then
+    env SPLUNK_HOME="$inst_dir" SPLUNK_DB="${inst_dir}/var/lib/splunk" "$inst_dir/bin/splunk" "$@"
+  else
+    local cmd_str="" arg
+    for arg in "$@"; do
+      cmd_str+=" $(printf '%q' "$arg")"
+    done
+    su -s /bin/bash "$owner" -c "SPLUNK_HOME=$(printf '%q' "$inst_dir") SPLUNK_DB=$(printf '%q' "${inst_dir}/var/lib/splunk") $(printf '%q' "$inst_dir/bin/splunk")${cmd_str}"
+  fi
+}
+
+# ==============================================================================
 # MAIN DISPATCH
 # ==============================================================================
 if [[ $# -eq 0 ]]; then
@@ -2038,15 +2256,16 @@ CMD="$1"
 shift
 
 case "$CMD" in
-  provision|create|deploy|clone)     cmd_provision_or_update "false" "$@" ;;
-  update|sync|upgrade)               cmd_provision_or_update "true" "$@" ;;
-  update-all|sync-all|upgrade-all)   cmd_update_all "$@" ;;
-  deprovision|delete|remove)         cmd_deprovision "$@" ;;
+  provision|create|deploy|clone)       cmd_provision_or_update "false" "$@" ;;
+  update|sync|upgrade)                 cmd_provision_or_update "true" "$@" ;;
+  update-all|sync-all|upgrade-all)     cmd_update_all "$@" ;;
+  deprovision|delete|remove)           cmd_deprovision "$@" ;;
   compile|compile-config|merge-config) cmd_compile "$@" ;;
-  check-conflicts|conflicts|check)   cmd_check_conflicts "$@" ;;
-  status|list)                       cmd_status "$@" ;;
-  config)                            cmd_config "$@" ;;
-  version|-v|--version)              printf 'Splunk Multi Level Forwarder (Splunk MLF) v%s\n' "$MLF_VERSION" ;;
-  -h|--help|help)                    usage ;;
-  *)                                 die "Unknown command: '$CMD' (run 'splunkmlf --help' for usage)" ;;
+  check-conflicts|conflicts|check)     cmd_check_conflicts "$@" ;;
+  exec|run)                            cmd_exec "$@" ;;
+  status|list)                         cmd_status "$@" ;;
+  config)                              cmd_config "$@" ;;
+  version|-v|--version)                printf 'Splunk Multi Level Forwarder (Splunk MLF) v%s\n' "$MLF_VERSION" ;;
+  -h|--help|help)                      usage ;;
+  *)                                   die "Unknown command: '$CMD' (run 'splunkmlf --help' for usage)" ;;
 esac

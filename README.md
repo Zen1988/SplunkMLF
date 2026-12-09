@@ -40,9 +40,9 @@ Prerequisites: `rsync` (`sudo dnf install -y rsync` or `sudo yum install -y rsyn
 ### Option 1: Download Release Package (No `git` required)
 
 ```bash
-curl -LO https://github.com/Zen1988/SplunkMLF/releases/latest/download/splunkmlf-v1.3.0.tar.gz
-tar -xzf splunkmlf-v1.3.0.tar.gz
-cd splunkmlf-v1.3.0
+curl -LO https://github.com/Zen1988/SplunkMLF/releases/latest/download/splunkmlf-v1.4.0.tar.gz
+tar -xzf splunkmlf-v1.4.0.tar.gz
+cd splunkmlf-v1.4.0
 sudo ./install.sh
 ```
 
@@ -107,7 +107,7 @@ disabled = 0
 
 ### 2. Provision a New Tenant Instance
 
-Creates `<INSTANCES_DIR>/splunk_app1`, assigns collision-free ports automatically, removes the source GUID (so a unique GUID is generated on first boot), registers the tenant in `/opt/SplunkMLF/conf/instances.db`, runs an automatic cross-instance conflict scan against `[main]` and all other tenants, sets ownership & SELinux contexts, and creates `/etc/systemd/system/splunk_app1.service`:
+Creates `<INSTANCES_DIR>/splunk_app1`, **rewrites `$SPLUNK_HOME`, `${SPLUNK_HOME}`, `$SPLUNK_DB`, and hardcoded main Splunk paths** (e.g., `/mnt/opt/splunk`) inside copied `.conf` files (`etc/splunk-launch.conf`, `etc/system/local/*.conf`, `etc/apps/*/local/*.conf`, and custom app `default/*.conf`) to the tenant's actual path so blacklists, monitors, certs, and scripts never read/write the main instance, assigns collision-free ports automatically, removes the source GUID, registers the tenant in `/opt/SplunkMLF/conf/instances.db`, runs an automatic cross-instance conflict scan, sets ownership & SELinux contexts, and creates `/etc/systemd/system/splunk_app1.service` (pinning both `SPLUNK_HOME` and `SPLUNK_DB`):
 
 ```bash
 # Basic provision (uses saved SRC_DIR from mlf.conf or auto-detected main Splunk)
@@ -129,6 +129,12 @@ sudo splunkmlf provision splunk_app3 \
 sudo splunkmlf provision splunk_app1 --dry-run
 ```
 
+> **Running Splunk CLI safely on a tenant**: If your shell profile exports `SPLUNK_HOME=/mnt/opt/splunk`, always run tenant CLI commands via `splunkmlf exec` so `SPLUNK_HOME` and `SPLUNK_DB` stay strictly isolated to that tenant:
+> ```bash
+> sudo splunkmlf exec splunk_app1 status
+> sudo splunkmlf exec splunk_app1 btool inputs list --debug
+> ```
+
 ---
 
 ### 3. Check Config Conflicts Across Main + All Tenants
@@ -137,6 +143,7 @@ Before starting a new tenant (or after editing configs), run `check-conflicts` t
 - **Port conflicts** (`mgmtHostPort`, `httpport`, `appServerPorts`, `kvstore`, `splunktcp`, `splunktcp-ssl`, `tcp`, `tcp-ssl`, `udp`, and active HEC `[http]`)
 - **Duplicate active data inputs** (`monitor://`, `batch://`, `script://`, HEC tokens, modular inputs)
 - **Duplicate identities** (`guid` in `instance.cfg`, `serverName` in `server.conf`)
+- **Path leaks (`[PATH LEAK]`)** — any leftover hardcoded main Splunk path (e.g., `/mnt/opt/splunk`) or unresolved `$SPLUNK_HOME` inside a tenant's `.conf` files
 
 ```bash
 sudo splunkmlf check-conflicts
