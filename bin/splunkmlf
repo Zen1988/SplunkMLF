@@ -28,7 +28,7 @@
 
 set -euo pipefail
 
-MLF_VERSION="1.4.1"
+MLF_VERSION="1.5.0"
 
 # ------------------------------- Defaults -------------------------------------
 MLF_HOME="${MLF_HOME:-/opt/SplunkMLF}"
@@ -76,16 +76,24 @@ Usage:
   sudo splunkmlf <command> [arguments] [options]
 
 Commands:
-  provision <name> [opts]     Provision a new tenant HF instance and register it
-                              (if target already exists, safely updates it).
+  provision <name> [opts]     Provision a CLEAN new tenant HF instance (strips
+                              legacy Splunk_TA_* / custom apps, disables
+                              deploymentclient.conf so Deployment Server cannot
+                              revert configs, compiles forwarding outputs.conf,
+                              and assigns free ports).
                               Aliases: create, deploy, clone
   update <name> [opts]        Update a registered tenant instance from main
-                              Splunk (backs up GUID & configs, replaces files,
-                              restores GUID & configs).
+                              Splunk (backs up GUID & configs, replaces core
+                              binaries/libs/defaults without re-adding legacy
+                              TAs, and restores GUID & configs).
                               Aliases: sync, upgrade
   update-all [opts]           Update ALL registered tenant instances from main
                               Splunk (use after patching main Splunk).
                               Aliases: sync-all, upgrade-all
+  clean-apps <name> [opts]    Clean an already-provisioned tenant by backing up
+                              and removing legacy Splunk_TA_* / custom apps,
+                              disabling deploymentclient.conf, and compiling
+                              outputs.conf (requires --yes).
   deprovision <name> [opts]   Stop, back up configs, remove systemd unit, delete
                               files, and unregister a tenant (requires --yes).
                               Aliases: delete, remove
@@ -128,6 +136,10 @@ Provision / Update Options:
       --kvstore-port PORT     KV Store port (default: auto-allocated)
       --disable-kvstore       Disable KV Store on newly provisioned instance
       --enable-web            Enable Splunk Web UI on newly provisioned instance
+      --copy-app NAME         Include a specific app from main during provision
+                              (repeatable: --copy-app TA-foo --copy-app TA-bar)
+      --copy-all-apps         Legacy mode: copy ALL apps & inputs.conf from main
+      --keep-deployment-client Do NOT disable deploymentclient.conf on tenant
       --keep-splunk-home-vars Do NOT expand $SPLUNK_HOME / $SPLUNK_DB to actual
                               tenant path in copied .conf files during provision
       --cpu-quota PCT         systemd CPUQuota for this tenant (e.g., 400%)
@@ -143,6 +155,12 @@ Compile Options:
       --include-disabled      Include disabled stanzas as commented blocks
       --include-builtin       Also include built-in Splunk app default/ configs
 
+Clean-Apps Options:
+      --keep-app NAME         Keep a specific custom app when cleaning (repeatable)
+      --reset-inputs          Reset etc/system/local/inputs.conf to a clean template
+      --keep-deployment-client Do NOT disable deploymentclient.conf on tenant
+      --yes                   Confirm cleaning the tenant instance
+
 Deprovision Options:
       --yes                   Confirm deletion of the tenant instance
       --no-backup             Skip backing up tenant configs before deletion
@@ -151,16 +169,19 @@ Examples:
   # 1. Compile messy main HF apps into single active inputs.conf & outputs.conf
   sudo splunkmlf compile --source /mnt/opt/splunk
 
-  # 2. Provision a new tenant from a custom source directory
+  # 2. Provision a clean new tenant from a custom source directory
   sudo splunkmlf provision splunk_app1 --source /mnt/opt/splunk
 
-  # 3. Check for port / duplicate input / identity conflicts across main + tenants
+  # 3. Clean legacy Splunk_TA_* apps & disable deploymentclient on an existing tenant
+  sudo splunkmlf clean-apps splunk_app1 --yes
+
+  # 4. Check for port / duplicate input / identity / deployment-client conflicts
   sudo splunkmlf check-conflicts
 
-  # 4. After patching main Splunk, update ALL tenants at once
+  # 5. After patching main Splunk, update ALL tenants at once
   sudo splunkmlf update-all
 
-  # 5. Deprovision a tenant cleanly (backs up configs first by default)
+  # 6. Deprovision a tenant cleanly (backs up configs first by default)
   sudo splunkmlf deprovision splunk_app1 --yes
 EOF
 }
@@ -172,6 +193,16 @@ normalize_path() {
     p="${p%/}"
   done
   printf '%s' "$p"
+}
+
+in_list() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    [[ "$item" == "$needle" ]] && return 0
+  done
+  return 1
 }
 
 set_mlf_home() {
@@ -888,6 +919,99 @@ rewrite_tenant_paths() {
   fi
 }
 
+# Ensures parent traversal perms, file ownership, and RHEL SELinux bin_t context.
+apply_tenant_ownership_and_selinux() {
+  local dst_dir="$1" splunk_user="$2" splunk_group="$3"
+  if [[ "$(id -u)" -ne 0 ]]; then
+    return 0
+  fi
+
+  # Ensure parent directories are traversable by SPLUNK_USER (guards against CIS umask 0027/0077)
+  local pdir
+  pdir="$(dirname "$dst_dir")"
+  for pdir in "$pdir" "$(dirname "$pdir")"; do
+    if [[ -d "$pdir" && "$pdir" != "/" && "$pdir" != "/mnt" && "$pdir" != "/opt" ]]; then
+      chmod a+rx "$pdir" 2>/dev/null || true
+    fi
+  done
+
+  log "Setting ownership to ${splunk_user}:${splunk_group} on $dst_dir..."
+  chown -R "${splunk_user}:${splunk_group}" "$dst_dir"
+
+  # On RHEL custom mounts (e.g., /mnt/...), default context is mnt_t which blocks
+  # systemd (init_t) from executing bin/splunk (status=203/EXEC). Label bin/ as bin_t.
+  if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+    log "SELinux is enabled; ensuring bin_t context on ${dst_dir}/bin for systemd execution..."
+    if command -v semanage >/dev/null 2>&1; then
+      semanage fcontext -a -t bin_t "${dst_dir}/bin(/.*)?" 2>/dev/null \
+        || semanage fcontext -m -t bin_t "${dst_dir}/bin(/.*)?" 2>/dev/null || true
+      if command -v restorecon >/dev/null 2>&1; then
+        restorecon -RF "${dst_dir}/bin" || true
+      fi
+    fi
+    if command -v chcon >/dev/null 2>&1; then
+      chcon -R -t bin_t "${dst_dir}/bin" || warn "chcon failed on ${dst_dir}/bin; check SELinux contexts if systemd returns 203/EXEC."
+    fi
+  fi
+}
+
+# Writes etc/system/local/deploymentclient.conf with disabled = true (highest Splunk
+# precedence) so a Deployment Server cannot overwrite or revert tenant configs.
+disable_deployment_client() {
+  local dst_dir="$1"
+  local dc_file="$dst_dir/etc/system/local/deploymentclient.conf"
+  mkdir -p "$(dirname "$dc_file")"
+  rm -f "$dc_file"
+  cat > "$dc_file" <<'EOF'
+# Managed by Splunk MLF: disabled by default so a Splunk Deployment Server
+# cannot push default serverclass apps and overwrite/revert this tenant's config.
+# Re-enable only if this tenant has its own dedicated Deployment Server serverclass.
+[deployment-client]
+disabled = true
+EOF
+  log "Disabled deploymentclient in $dc_file (prevents Deployment Server config reverts)."
+}
+
+# Writes a clean starter etc/system/local/inputs.conf for a tenant instance.
+write_clean_tenant_inputs() {
+  local dst_dir="$1" src_dir="$2"
+  local in_file="$dst_dir/etc/system/local/inputs.conf"
+  mkdir -p "$(dirname "$in_file")"
+  rm -f "$in_file"
+  cat > "$in_file" <<EOF
+# Clean tenant inputs.conf created by Splunk MLF
+# Add only the dedicated listener ports/monitors assigned to this tenant.
+# Tip: Run 'sudo splunkmlf compile --source ${src_dir}' to view all active
+#      inputs from the main HF with their source file:line provenance.
+[default]
+host = $(hostname -s)
+EOF
+  log "Created clean tenant inputs.conf at $in_file"
+}
+
+# Replaces any symlinks in tenant etc/system/local or etc/splunk-launch.conf that
+# point outside the tenant (e.g., back into main) with standalone local copies.
+dereference_external_symlinks() {
+  local dst_dir="$1" src_dir="$2"
+  local link target
+  local search_paths=()
+  [[ -L "$dst_dir/etc/splunk-launch.conf" ]] && search_paths+=("$dst_dir/etc/splunk-launch.conf")
+  if [[ -d "$dst_dir/etc/system/local" ]]; then
+    while IFS= read -r link; do
+      [[ -n "$link" ]] && search_paths+=("$link")
+    done < <(find "$dst_dir/etc/system/local" -maxdepth 1 -type l 2>/dev/null)
+  fi
+  (( ${#search_paths[@]} > 0 )) || return 0
+
+  for link in "${search_paths[@]}"; do
+    target="$(readlink -f "$link" 2>/dev/null || true)"
+    if [[ -n "$target" && "$target" != "$dst_dir/"* && -e "$target" ]]; then
+      warn "Replacing external symlink '$link' -> '$target' with an isolated local copy."
+      cp -aL "$link" "${link}.mlf_deref" && mv -f "${link}.mlf_deref" "$link"
+    fi
+  done
+}
+
 # ==============================================================================
 # COMMAND: provision / update (initial clone OR upgrade/re-sync)
 # ==============================================================================
@@ -909,6 +1033,9 @@ cmd_provision_or_update() {
   local kvstore_port=""
   local disable_kvstore="$DEFAULT_DISABLE_KVSTORE"
   local enable_web="$DEFAULT_ENABLE_WEB"
+  local copy_apps=()
+  local copy_all_apps="false"
+  local keep_deployment_client="false"
   local expand_splunk_vars="true"
   local cpu_quota="$SYSTEMD_CPU_QUOTA"
   local mem_max="$SYSTEMD_MEMORY_MAX"
@@ -923,30 +1050,33 @@ cmd_provision_or_update() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -s|--source)             src_dir="${2:-}"; shift 2 ;;
-      -t|--target)             dst_dir="${2:-}"; shift 2 ;;
-      -n|--name)               inst_name="${2:-}"; shift 2 ;;
-      --server-name)           server_name="${2:-}"; shift 2 ;;
-      --service-name)          service_name="${2:-}"; shift 2 ;;
-      -u|--user)               splunk_user="${2:-}"; shift 2 ;;
-      -g|--group)              splunk_group="${2:-}"; shift 2 ;;
-      --mlf-home)              set_mlf_home "${2:-}"; shift 2 ;;
-      --backup-dir)            backup_base="${2:-}"; shift 2 ;;
-      --mgmt-port)             mgmt_port="${2:-}"; shift 2 ;;
-      --web-port)              web_port="${2:-}"; shift 2 ;;
-      --appserver-port)        appserver_port="${2:-}"; shift 2 ;;
-      --kvstore-port)          kvstore_port="${2:-}"; shift 2 ;;
-      --disable-kvstore)       disable_kvstore="true"; shift ;;
-      --enable-web)            enable_web="true"; shift ;;
-      --keep-splunk-home-vars) expand_splunk_vars="false"; shift ;;
-      --cpu-quota)             cpu_quota="${2:-}"; shift 2 ;;
-      --memory-max)            mem_max="${2:-}"; shift 2 ;;
-      --no-systemd)            manage_systemd="false"; shift ;;
-      --start)                 start_mode="always"; shift ;;
-      --no-start)           start_mode="never"; shift ;;
-      --dry-run)            dry_run="true"; shift ;;
-      -h|--help)            usage; exit 0 ;;
-      *)                    die "Unknown option: $1 (use --help)" ;;
+      -s|--source)              src_dir="${2:-}"; shift 2 ;;
+      -t|--target)              dst_dir="${2:-}"; shift 2 ;;
+      -n|--name)                inst_name="${2:-}"; shift 2 ;;
+      --server-name)            server_name="${2:-}"; shift 2 ;;
+      --service-name)           service_name="${2:-}"; shift 2 ;;
+      -u|--user)                splunk_user="${2:-}"; shift 2 ;;
+      -g|--group)               splunk_group="${2:-}"; shift 2 ;;
+      --mlf-home)               set_mlf_home "${2:-}"; shift 2 ;;
+      --backup-dir)             backup_base="${2:-}"; shift 2 ;;
+      --mgmt-port)              mgmt_port="${2:-}"; shift 2 ;;
+      --web-port)               web_port="${2:-}"; shift 2 ;;
+      --appserver-port)         appserver_port="${2:-}"; shift 2 ;;
+      --kvstore-port)           kvstore_port="${2:-}"; shift 2 ;;
+      --disable-kvstore)        disable_kvstore="true"; shift ;;
+      --enable-web)             enable_web="true"; shift ;;
+      --copy-app)               [[ -n "${2:-}" ]] || die "--copy-app requires an app name"; copy_apps+=("${2}"); shift 2 ;;
+      --copy-all-apps)          copy_all_apps="true"; shift ;;
+      --keep-deployment-client) keep_deployment_client="true"; shift ;;
+      --keep-splunk-home-vars)  expand_splunk_vars="false"; shift ;;
+      --cpu-quota)              cpu_quota="${2:-}"; shift 2 ;;
+      --memory-max)             mem_max="${2:-}"; shift 2 ;;
+      --no-systemd)             manage_systemd="false"; shift ;;
+      --start)                  start_mode="always"; shift ;;
+      --no-start)               start_mode="never"; shift ;;
+      --dry-run)                dry_run="true"; shift ;;
+      -h|--help)                usage; exit 0 ;;
+      *)                        die "Unknown option: $1 (use --help)" ;;
     esac
   done
 
@@ -1054,6 +1184,11 @@ cmd_provision_or_update() {
   if [[ "$existing_target" == "false" ]]; then
     log "Splunk Name     : $server_name"
     log "Assigned Ports  : mgmt=$mgmt_port, web=$web_port (enabled=$enable_web), appserver=$appserver_port, kvstore=$kvstore_port (disabled=$disable_kvstore)"
+    if [[ "$copy_all_apps" == "true" ]]; then
+      log "App Policy      : LEGACY (--copy-all-apps)"
+    else
+      log "App Policy      : CLEAN (strips legacy Splunk_TA_* / custom apps; compiles outputs.conf; keep-dc=${keep_deployment_client})"
+    fi
   else
     log "Backup Base     : $backup_base"
   fi
@@ -1062,9 +1197,11 @@ cmd_provision_or_update() {
 
   if [[ "$dry_run" == "true" ]]; then
     if [[ "$existing_target" == "true" ]]; then
-      log "[DRY-RUN] Would stop ${service_name}.service (if running), back up GUID & configs to ${backup_base}/${inst_name}-<timestamp>/, replace binaries/libs/defaults from $src_dir, restore GUID & configs, update registry, fix ownership/SELinux, and restart if previously running."
+      log "[DRY-RUN] Would stop ${service_name}.service (if running), back up GUID & configs to ${backup_base}/${inst_name}-<timestamp>/, replace core binaries/libs/defaults from $src_dir (without re-adding excluded legacy apps), restore GUID & configs, update registry, fix ownership/SELinux, and restart if previously running."
+    elif [[ "$copy_all_apps" == "true" ]]; then
+      log "[DRY-RUN] Would clone ALL apps from $src_dir -> $dst_dir (excluding runtime var/ and source GUID), configure ports & serverName, register in $REGISTRY_FILE, create /etc/systemd/system/${service_name}.service, and fix ownership/SELinux."
     else
-      log "[DRY-RUN] Would clone $src_dir -> $dst_dir (excluding runtime var/ and source GUID), configure ports & serverName, register in $REGISTRY_FILE, create /etc/systemd/system/${service_name}.service, and fix ownership/SELinux."
+      log "[DRY-RUN] Would provision CLEAN tenant $src_dir -> $dst_dir (excluding legacy custom/Splunk_TA_* apps, built-in local/ overrides, inputs.conf, and deploymentclient.conf; compiling outputs.conf), configure ports & serverName, register in $REGISTRY_FILE, create /etc/systemd/system/${service_name}.service, and fix ownership/SELinux."
     fi
     return 0
   fi
@@ -1102,6 +1239,23 @@ cmd_provision_or_update() {
       done
     fi
 
+    # Never re-introduce non-builtin legacy apps (e.g., Splunk_TA_*, deploymentclient)
+    # from main into a clean tenant that does not already have them installed.
+    if [[ -d "$src_dir/etc/apps" ]]; then
+      local src_app_path src_app_name skipped_src_apps=0
+      for src_app_path in "$src_dir"/etc/apps/*; do
+        [[ -d "$src_app_path" ]] || continue
+        src_app_name="$(basename "$src_app_path")"
+        if ! is_builtin_splunk_app "$src_app_name" && [[ ! -d "$dst_dir/etc/apps/$src_app_name" ]]; then
+          rsync_opts+=( "--exclude=/etc/apps/${src_app_name}/" )
+          skipped_src_apps=$((skipped_src_apps + 1))
+        fi
+      done
+      if (( skipped_src_apps > 0 )); then
+        log "Excluding ${skipped_src_apps} non-builtin app(s) present only in main so clean tenant stays clean."
+      fi
+    fi
+
     log "Replacing Splunk binaries, libraries, and defaults from $src_dir -> $dst_dir..."
     rsync "${rsync_opts[@]}" "$src_dir/" "$dst_dir/"
 
@@ -1113,14 +1267,57 @@ cmd_provision_or_update() {
     log "Creating tenant directory: $dst_dir"
     mkdir -p "$dst_dir"
 
-    log "Cloning Splunk from $src_dir -> $dst_dir (excluding source runtime var/ and source GUID)..."
-    rsync -aH \
-      --exclude='/etc/instance.cfg' \
-      --exclude='/var/run/*' \
-      --exclude='/var/log/*' \
-      --exclude='/var/lib/splunk/*' \
-      --exclude='/var/spool/*' \
-      "$src_dir/" "$dst_dir/"
+    local prov_rsync_opts=(
+      -aH
+      --exclude='/etc/instance.cfg'
+      --exclude='/var/run/*'
+      --exclude='/var/log/*'
+      --exclude='/var/lib/splunk/*'
+      --exclude='/var/spool/*'
+    )
+
+    local excluded_apps_cnt=0 kept_custom_cnt=0
+    if [[ "$copy_all_apps" != "true" ]]; then
+      prov_rsync_opts+=(
+        --exclude='/etc/system/local/inputs.conf'
+        --exclude='/etc/system/local/deploymentclient.conf'
+        --exclude='/etc/disabled-apps/'
+      )
+
+      if (( ${#copy_apps[@]} > 0 )); then
+        local req_app
+        for req_app in "${copy_apps[@]}"; do
+          if [[ ! -d "$src_dir/etc/apps/$req_app" ]]; then
+            warn "Requested --copy-app '$req_app' not found in $src_dir/etc/apps/."
+          fi
+        done
+      fi
+
+      if [[ -d "$src_dir/etc/apps" ]]; then
+        local src_app_path src_app_name
+        for src_app_path in "$src_dir"/etc/apps/*; do
+          [[ -e "$src_app_path" ]] || continue
+          src_app_name="$(basename "$src_app_path")"
+          if is_builtin_splunk_app "$src_app_name"; then
+            # Built-in Splunk app: keep clean default/, strip main's local/ overrides
+            prov_rsync_opts+=(
+              "--exclude=/etc/apps/${src_app_name}/local/"
+              "--exclude=/etc/apps/${src_app_name}/metadata/local.meta"
+            )
+          elif (( ${#copy_apps[@]} > 0 )) && in_list "$src_app_name" "${copy_apps[@]}"; then
+            kept_custom_cnt=$((kept_custom_cnt + 1))
+          else
+            prov_rsync_opts+=( "--exclude=/etc/apps/${src_app_name}/" )
+            excluded_apps_cnt=$((excluded_apps_cnt + 1))
+          fi
+        done
+      fi
+      log "Cloning CLEAN Splunk from $src_dir -> $dst_dir (excluded ${excluded_apps_cnt} legacy/custom app(s), kept ${kept_custom_cnt} via --copy-app)..."
+    else
+      log "Cloning Splunk (--copy-all-apps legacy mode) from $src_dir -> $dst_dir..."
+    fi
+
+    rsync "${prov_rsync_opts[@]}" "$src_dir/" "$dst_dir/"
 
     mkdir -p \
       "$dst_dir/var/run/splunk" \
@@ -1129,6 +1326,25 @@ cmd_provision_or_update() {
       "$dst_dir/var/spool/splunk"
 
     rm -f "$dst_dir/etc/instance.cfg"
+
+    # Guard against symlinks in etc/system/local pointing back to main Splunk
+    dereference_external_symlinks "$dst_dir" "$src_dir"
+
+    if [[ "$copy_all_apps" != "true" ]]; then
+      write_clean_tenant_inputs "$dst_dir" "$src_dir"
+
+      log "Compiling active forwarding outputs.conf from $src_dir -> $dst_dir/etc/system/local/outputs.conf..."
+      compile_splunk_conf "$src_dir" "outputs.conf" "$dst_dir/etc/system/local/outputs.conf" "false" "false"
+      local out_stanzas
+      out_stanzas="$(awk '/^# Active stanzas:/{print $4; exit}' "$dst_dir/etc/system/local/outputs.conf")"
+      log "Compiled ${out_stanzas:-0} active outputs.conf stanza(s) into $dst_dir/etc/system/local/outputs.conf"
+    fi
+
+    if [[ "$keep_deployment_client" != "true" ]]; then
+      disable_deployment_client "$dst_dir"
+    else
+      warn "Keeping deploymentclient.conf active (--keep-deployment-client); ensure this tenant has a dedicated Deployment Server serverclass so configs are not reverted."
+    fi
 
     log "Rewriting \$SPLUNK_HOME / \$SPLUNK_DB and source path references to actual tenant path ($dst_dir)..."
     rewrite_tenant_paths "$src_dir" "$dst_dir" "all" "$expand_splunk_vars"
@@ -1172,35 +1388,7 @@ cmd_provision_or_update() {
   fi
 
   # Ownership, Parent Traversal, & SELinux (RHEL)
-  if [[ "$(id -u)" -eq 0 ]]; then
-    # Ensure parent directories are traversable by SPLUNK_USER (guards against CIS umask 0027/0077)
-    local pdir
-    pdir="$(dirname "$dst_dir")"
-    for pdir in "$pdir" "$(dirname "$pdir")"; do
-      if [[ -d "$pdir" && "$pdir" != "/" && "$pdir" != "/mnt" && "$pdir" != "/opt" ]]; then
-        chmod a+rx "$pdir" 2>/dev/null || true
-      fi
-    done
-
-    log "Setting ownership to ${splunk_user}:${splunk_group} on $dst_dir..."
-    chown -R "${splunk_user}:${splunk_group}" "$dst_dir"
-
-    # On RHEL custom mounts (e.g., /mnt/...), default context is mnt_t which blocks
-    # systemd (init_t) from executing bin/splunk (status=203/EXEC). Label bin/ as bin_t.
-    if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
-      log "SELinux is enabled; ensuring bin_t context on ${dst_dir}/bin for systemd execution..."
-      if command -v semanage >/dev/null 2>&1; then
-        semanage fcontext -a -t bin_t "${dst_dir}/bin(/.*)?" 2>/dev/null \
-          || semanage fcontext -m -t bin_t "${dst_dir}/bin(/.*)?" 2>/dev/null || true
-        if command -v restorecon >/dev/null 2>&1; then
-          restorecon -RF "${dst_dir}/bin" || true
-        fi
-      fi
-      if command -v chcon >/dev/null 2>&1; then
-        chcon -R -t bin_t "${dst_dir}/bin" || warn "chcon failed on ${dst_dir}/bin; check SELinux contexts if systemd returns 203/EXEC."
-      fi
-    fi
-  fi
+  apply_tenant_ownership_and_selinux "$dst_dir" "$splunk_user" "$splunk_group"
 
   # Systemd service unit
   if [[ "$manage_systemd" == "true" ]] && command -v systemctl >/dev/null 2>&1; then
@@ -1462,6 +1650,197 @@ cmd_deprovision() {
   registry_remove "$inst_name"
   log "Unregistered '$inst_name' from $REGISTRY_FILE"
   log "Deprovision complete for '$inst_name'."
+}
+
+# ==============================================================================
+# COMMAND: clean-apps (strip legacy TAs & disable deploymentclient on a tenant)
+# ==============================================================================
+cmd_clean_apps() {
+  local inst_name=""
+  local src_dir=""
+  local dst_dir=""
+  local service_name=""
+  local backup_base=""
+  local keep_apps=()
+  local reset_inputs="false"
+  local keep_deployment_client="false"
+  local expand_splunk_vars="true"
+  local confirm="false"
+  local manage_systemd="true"
+  local dry_run="false"
+
+  if [[ $# -gt 0 && "$1" != -* ]]; then
+    inst_name="$1"
+    shift
+  fi
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -s|--source)              src_dir="${2:-}"; shift 2 ;;
+      -t|--target)              dst_dir="${2:-}"; shift 2 ;;
+      -n|--name)                inst_name="${2:-}"; shift 2 ;;
+      --service-name)           service_name="${2:-}"; shift 2 ;;
+      --mlf-home)               set_mlf_home "${2:-}"; shift 2 ;;
+      --backup-dir)             backup_base="${2:-}"; shift 2 ;;
+      --keep-app)               [[ -n "${2:-}" ]] || die "--keep-app requires an app name"; keep_apps+=("${2}"); shift 2 ;;
+      --reset-inputs)           reset_inputs="true"; shift ;;
+      --keep-deployment-client) keep_deployment_client="true"; shift ;;
+      --keep-splunk-home-vars)  expand_splunk_vars="false"; shift ;;
+      --no-systemd)             manage_systemd="false"; shift ;;
+      --yes)                    confirm="true"; shift ;;
+      --dry-run)                dry_run="true"; shift ;;
+      -h|--help)                usage; exit 0 ;;
+      *)                        die "Unknown option for clean-apps: $1" ;;
+    esac
+  done
+
+  [[ -n "$inst_name" ]] || die "Specify tenant name to clean. Example: sudo splunkmlf clean-apps splunk_app1 --yes"
+  validate_instance_name "$inst_name"
+
+  local reg_line reg_dst="" reg_svc="" reg_src="" reg_user="" reg_group=""
+  reg_line="$(registry_get "$inst_name")"
+  if [[ -n "$reg_line" ]]; then
+    IFS='|' read -r _ reg_dst reg_svc reg_src reg_user reg_group _ <<< "$reg_line"
+  fi
+
+  src_dir="$(resolve_source_dir "$src_dir" "$reg_src")"
+  dst_dir="$(normalize_path "${dst_dir:-${reg_dst:-${INSTANCES_DIR}/${inst_name}}}")"
+  service_name="${service_name:-${reg_svc:-${inst_name}}}"
+  backup_base="${backup_base:-${BACKUP_BASE}}"
+
+  case "$dst_dir" in
+    ""|"/"|"/opt"|"/etc"|"/var"|"/usr"|"/home"|"/root"|"/tmp"|"/bin"|"/sbin"|"$MLF_HOME"|"$INSTANCES_DIR"|"$SRC_DIR"|"$src_dir")
+      die "Refusing to clean unsafe or main Splunk directory: '$dst_dir'"
+      ;;
+  esac
+  [[ -d "$dst_dir/etc" ]] || die "Tenant Splunk directory not found at: $dst_dir"
+
+  local splunk_user splunk_group
+  splunk_user="${reg_user:-$(stat -c '%U' "$dst_dir" 2>/dev/null || echo 'splunk')}"
+  splunk_group="${reg_group:-$(stat -c '%G' "$dst_dir" 2>/dev/null || echo "$splunk_user")}"
+
+  local remove_apps=() clean_builtin_locals=() app_path app_name
+  if [[ -d "$dst_dir/etc/apps" ]]; then
+    for app_path in "$dst_dir"/etc/apps/*; do
+      [[ -e "$app_path" ]] || continue
+      app_name="$(basename "$app_path")"
+      if is_builtin_splunk_app "$app_name"; then
+        if [[ -d "$app_path/local" || -f "$app_path/metadata/local.meta" ]]; then
+          clean_builtin_locals+=("$app_name")
+        fi
+      elif (( ${#keep_apps[@]} > 0 )) && in_list "$app_name" "${keep_apps[@]}"; then
+        continue
+      else
+        remove_apps+=("$app_name")
+      fi
+    done
+  fi
+
+  log "============================================================"
+  log "Splunk MLF v${MLF_VERSION} — CLEAN TENANT APPS"
+  log "============================================================"
+  log "Tenant Instance : $inst_name ($dst_dir)"
+  log "Source (Main)   : $src_dir"
+  log "Custom Apps Out : ${#remove_apps[@]} app(s) to back up & remove"
+  log "Built-in Locals : ${#clean_builtin_locals[@]} built-in app(s) with local/ overrides to clean"
+  log "Disable DeployC : $( [[ "$keep_deployment_client" == "true" ]] && echo "no (--keep-deployment-client)" || echo "yes" )"
+  log "Reset inputs    : $reset_inputs"
+  log "Dry Run         : $dry_run"
+  log "============================================================"
+
+  if (( ${#remove_apps[@]} > 0 )); then
+    log "Apps scheduled for backup & removal:"
+    for app_name in "${remove_apps[@]}"; do
+      log "  - etc/apps/${app_name}"
+    done
+  fi
+  if (( ${#clean_builtin_locals[@]} > 0 )); then
+    log "Built-in app local/ overrides scheduled for backup & removal:"
+    for app_name in "${clean_builtin_locals[@]}"; do
+      log "  - etc/apps/${app_name}/local"
+    done
+  fi
+
+  if [[ "$dry_run" == "true" ]]; then
+    log "[DRY-RUN] No changes were made. Re-run with --yes to apply."
+    return 0
+  fi
+
+  if [[ "$confirm" != "true" ]]; then
+    die "Refusing to clean '$inst_name' ($dst_dir) without --yes flag (run with --dry-run first to preview)."
+  fi
+
+  if [[ "$(id -u)" -ne 0 && "$manage_systemd" == "true" ]]; then
+    die "Please run as root (sudo) to stop/start systemd services and fix ownership (or pass --no-systemd for local testing)."
+  fi
+
+  local was_running="false"
+  if is_instance_running "$dst_dir" "$service_name" "$manage_systemd"; then
+    was_running="true"
+    stop_instance "$dst_dir" "$service_name" "$splunk_user" "$manage_systemd"
+  fi
+
+  backup_instance_state "$src_dir" "$dst_dir" "${inst_name}-pre-clean" "$backup_base"
+
+  if (( ${#remove_apps[@]} > 0 )); then
+    mkdir -p "$LAST_BACKUP_PATH/removed_apps"
+    for app_name in "${remove_apps[@]}"; do
+      if [[ -d "$dst_dir/etc/apps/$app_name" ]]; then
+        rsync -a "$dst_dir/etc/apps/$app_name/" "$LAST_BACKUP_PATH/removed_apps/$app_name/"
+      elif [[ -L "$dst_dir/etc/apps/$app_name" ]]; then
+        cp -a "$dst_dir/etc/apps/$app_name" "$LAST_BACKUP_PATH/removed_apps/$app_name"
+      fi
+      rm -rf "${dst_dir:?}/etc/apps/${app_name}"
+      log "  Removed etc/apps/${app_name}"
+    done
+  fi
+
+  if (( ${#clean_builtin_locals[@]} > 0 )); then
+    for app_name in "${clean_builtin_locals[@]}"; do
+      rm -rf "${dst_dir:?}/etc/apps/${app_name}/local"
+      rm -f "${dst_dir:?}/etc/apps/${app_name}/metadata/local.meta"
+      log "  Cleaned local/ overrides in built-in app etc/apps/${app_name}"
+    done
+  fi
+
+  if [[ -d "$dst_dir/etc/disabled-apps" ]]; then
+    rm -rf "${dst_dir:?}/etc/disabled-apps"
+    log "  Cleared etc/disabled-apps/"
+  fi
+
+  dereference_external_symlinks "$dst_dir" "$src_dir"
+
+  # Ensure tenant retains active forwarding outputs.conf if outputs previously lived in a removed app
+  local tenant_out="$dst_dir/etc/system/local/outputs.conf"
+  if [[ ! -f "$tenant_out" ]] || ! grep -qE '^[[:space:]]*\[tcpout' "$tenant_out" 2>/dev/null; then
+    if [[ -d "$src_dir/etc" ]]; then
+      log "Tenant etc/system/local/outputs.conf lacks [tcpout]; compiling active outputs.conf from $src_dir..."
+      compile_splunk_conf "$src_dir" "outputs.conf" "$tenant_out" "false" "false"
+    fi
+  fi
+
+  if [[ "$keep_deployment_client" != "true" ]]; then
+    disable_deployment_client "$dst_dir"
+  fi
+
+  if [[ "$reset_inputs" == "true" ]]; then
+    write_clean_tenant_inputs "$dst_dir" "$src_dir"
+  fi
+
+  rewrite_tenant_paths "$src_dir" "$dst_dir" "all" "$expand_splunk_vars"
+  apply_tenant_ownership_and_selinux "$dst_dir" "$splunk_user" "$splunk_group"
+
+  log "Pre-clean backup preserved at: $LAST_BACKUP_PATH"
+
+  if ! run_conflict_check "$src_dir" "false"; then
+    warn "Remaining conflicts detected above — review before starting '${service_name}.service'."
+  fi
+
+  if [[ "$was_running" == "true" ]]; then
+    start_instance "$dst_dir" "$service_name" "$splunk_user" "$manage_systemd"
+  fi
+
+  log "Clean complete for tenant '$inst_name'."
 }
 
 # ==============================================================================
@@ -2028,11 +2407,28 @@ extract_instance_conflicts() {
   fi
 }
 
-# Scan a tenant's .conf files for leftover hardcoded main-instance paths or
-# unresolved $SPLUNK_HOME variables that could accidentally target [main].
+# Scan a tenant's .conf files for leftover hardcoded main-instance paths,
+# unresolved $SPLUNK_HOME variables, or symlinks pointing back to [main].
 scan_tenant_path_leaks() {
   local inst_label="$1" sdir="$2" main_src="$3" out_records="$4"
-  local files=() f app_dir app_name
+  local files=() f app_dir app_name link target
+
+  # Check for symlinks in etc/system/local or etc/apps pointing back into main Splunk
+  if [[ -n "$main_src" ]]; then
+    local link_dirs=()
+    [[ -d "$sdir/etc/system/local" ]] && link_dirs+=("$sdir/etc/system/local")
+    [[ -d "$sdir/etc/apps" ]]         && link_dirs+=("$sdir/etc/apps")
+    if (( ${#link_dirs[@]} > 0 )); then
+      while IFS= read -r link; do
+        [[ -n "$link" ]] || continue
+        target="$(readlink -f "$link" 2>/dev/null || true)"
+        if [[ -n "$target" && ( "$target" == "$main_src" || "$target" == "$main_src/"* ) ]]; then
+          printf 'PATHLEAK|Symlink points back to main Splunk (%s)|%s|symlink|%s -> %s\n' \
+            "$main_src" "$inst_label" "$link" "$target" >> "$out_records"
+        fi
+      done < <(find "${link_dirs[@]}" -maxdepth 2 -type l 2>/dev/null | LC_ALL=C sort)
+    fi
+  fi
 
   [[ -f "$sdir/etc/splunk-launch.conf" ]] && files+=("$sdir/etc/splunk-launch.conf")
   if [[ -d "$sdir/etc/system/local" ]]; then
@@ -2084,6 +2480,50 @@ scan_tenant_path_leaks() {
   ' "${files[@]}" >> "$out_records"
 }
 
+# Detect if a tenant has an active deploymentclient.conf targeting a Deployment Server
+# without [deployment-client] disabled = true (which can revert/overwrite tenant configs).
+scan_tenant_deployment_client() {
+  local inst_label="$1" sdir="$2" out_records="$3"
+  local dc_files=() f
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && dc_files+=("$f")
+  done < <(collect_conf_files "$sdir" "deploymentclient.conf" "false" "false")
+
+  (( ${#dc_files[@]} > 0 )) || return 0
+
+  awk -v inst="$inst_label" '
+    function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+    function is_disabled_val(v, lv) {
+      lv = tolower(trim(v))
+      return (lv == "1" || lv == "true" || lv == "t" || lv == "yes" || lv == "y")
+    }
+    FNR == 1 { st = "" }
+    {
+      sub(/\r$/, "", $0)
+      line = trim($0)
+      if (line == "" || substr(line, 1, 1) == "#") next
+      if (line ~ /^\[.*\]$/) { st = substr(line, 2, length(line) - 2); next }
+      eq = index(line, "=")
+      if (eq > 0) {
+        k = trim(substr(line, 1, eq - 1))
+        v = trim(substr(line, eq + 1))
+        if (st == "deployment-client" && k == "disabled") {
+          dc_dis = v
+        }
+        if (st == "target-broker:deploymentServer" && k == "targetUri" && v != "") {
+          uri = v
+          uri_loc = FILENAME ":" FNR
+        }
+      }
+    }
+    END {
+      if (uri != "" && !is_disabled_val(dc_dis)) {
+        printf "DEPLOYCLIENT|Active Deployment Server (%s) may revert/overwrite tenant configs|%s|[target-broker:deploymentServer]|%s\n", uri, inst, uri_loc
+      }
+    }
+  ' "${dc_files[@]}" >> "$out_records"
+}
+
 # Runs cross-instance conflict scan across main Splunk + all registered tenants.
 # Args: <main_src_override> <quiet_if_clean: true|false>
 # Returns 0 if clean, 2 if conflicts detected.
@@ -2112,6 +2552,7 @@ run_conflict_check() {
     [[ -d "$inst_dir/etc" ]] || continue
     extract_instance_conflicts "$inst_name" "$inst_dir" "$records_file"
     scan_tenant_path_leaks "$inst_name" "$inst_dir" "$base_src" "$records_file"
+    scan_tenant_deployment_client "$inst_name" "$inst_dir" "$records_file"
     scanned=$((scanned + 1))
   done <<< "$(list_all_instance_names)"
 
@@ -2143,19 +2584,19 @@ run_conflict_check() {
       }
     }
     END {
-      port_c = 0; input_c = 0; id_c = 0; path_c = 0
+      port_c = 0; input_c = 0; id_c = 0; path_c = 0; dc_c = 0
       for (i = 1; i <= g_total; i++) {
         g = g_order[i]
         cat = g_cat[g]
         key = g_key[g]
 
         # Conflict if:
-        #   - PATHLEAK on any tenant
+        #   - PATHLEAK or active DEPLOYCLIENT on any tenant
         #   - 2+ distinct instances collide on same PORT / INPUT / IDENTITY
         #   - Same instance binds same PORT with 2+ different schemes/services
         #     (allows valid same-scheme remote-IP filters like [splunktcp://9997] + [splunktcp://10.x.x.x:9997])
         is_conflict = 0
-        if (cat == "PATHLEAK") {
+        if (cat == "PATHLEAK" || cat == "DEPLOYCLIENT") {
           is_conflict = 1
         } else if (uniq_inst[g] > 1) {
           is_conflict = 1
@@ -2186,6 +2627,9 @@ run_conflict_check() {
         } else if (cat == "PATHLEAK") {
           path_c++
           printf "[PATH LEAK] %s (%d occurrence(s))\n", key, cnt[g]
+        } else if (cat == "DEPLOYCLIENT") {
+          dc_c++
+          printf "[DEPLOYMENT CLIENT] %s (%d tenant(s))\n", key, uniq_inst[g]
         } else {
           id_c++
           printf "[IDENTITY CONFLICT] %s (%d instances share the same identity)\n", key, uniq_inst[g]
@@ -2197,27 +2641,27 @@ run_conflict_check() {
         printf "\n"
       }
 
-      total_c = port_c + input_c + id_c + path_c
-      printf "SUMMARY|%d|%d|%d|%d|%d\n", total_c, port_c, input_c, id_c, path_c
+      total_c = port_c + input_c + id_c + path_c + dc_c
+      printf "SUMMARY|%d|%d|%d|%d|%d|%d\n", total_c, port_c, input_c, id_c, path_c, dc_c
     }
   ' "$records_file")"
   rm -f "$records_file"
 
-  local summary_line total_c port_c input_c id_c path_c body
+  local summary_line total_c port_c input_c id_c path_c dc_c body
   summary_line="$(printf '%s\n' "$report" | tail -n 1)"
-  IFS='|' read -r _ total_c port_c input_c id_c path_c <<< "$summary_line"
+  IFS='|' read -r _ total_c port_c input_c id_c path_c dc_c <<< "$summary_line"
   body="$(printf '%s\n' "$report" | sed '$d')"
 
   if (( total_c > 0 )); then
     warn "============================================================"
     warn "CONFLICT CHECK FAILED ($scanned instance(s) scanned, including [main])"
-    warn "Port: $port_c | Duplicate inputs: $input_c | Identity: $id_c | Path leaks: $path_c"
+    warn "Port: $port_c | Duplicate inputs: $input_c | Identity: $id_c | Path leaks: $path_c | Deployment client: $dc_c"
     warn "============================================================"
     printf '%s\n' "$body" >&2
     return 2
   else
     if [[ "$quiet_clean" != "true" ]]; then
-      log "Conflict check PASSED ($scanned instance(s) scanned, including [main]): 0 port, input, identity, or path-leak conflicts."
+      log "Conflict check PASSED ($scanned instance(s) scanned, including [main]): 0 port, input, identity, path-leak, or deployment-client conflicts."
     fi
     return 0
   fi
@@ -2293,6 +2737,7 @@ case "$CMD" in
   provision|create|deploy|clone)       cmd_provision_or_update "false" "$@" ;;
   update|sync|upgrade)                 cmd_provision_or_update "true" "$@" ;;
   update-all|sync-all|upgrade-all)     cmd_update_all "$@" ;;
+  clean-apps|clean)                    cmd_clean_apps "$@" ;;
   deprovision|delete|remove)           cmd_deprovision "$@" ;;
   compile|compile-config|merge-config) cmd_compile "$@" ;;
   check-conflicts|conflicts|check)     cmd_check_conflicts "$@" ;;

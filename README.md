@@ -40,9 +40,9 @@ Prerequisites: `rsync` (`sudo dnf install -y rsync` or `sudo yum install -y rsyn
 ### Option 1: Download Release Package (No `git` required)
 
 ```bash
-curl -LO https://github.com/Zen1988/SplunkMLF/releases/latest/download/splunkmlf-v1.4.1.tar.gz
-tar -xzf splunkmlf-v1.4.1.tar.gz
-cd splunkmlf-v1.4.1
+curl -LO https://github.com/Zen1988/SplunkMLF/releases/latest/download/splunkmlf-v1.5.0.tar.gz
+tar -xzf splunkmlf-v1.5.0.tar.gz
+cd splunkmlf-v1.5.0
 sudo ./install.sh
 ```
 
@@ -105,16 +105,23 @@ disabled = 0
 
 ---
 
-### 2. Provision a New Tenant Instance
+### 2. Provision a Clean New Tenant Instance
 
-Creates `<INSTANCES_DIR>/splunk_app1`, **rewrites `$SPLUNK_HOME`, `${SPLUNK_HOME}`, `$SPLUNK_DB`, and hardcoded main Splunk paths** (e.g., `/mnt/opt/splunk`) inside copied `.conf` files (`etc/splunk-launch.conf`, `etc/system/local/*.conf`, `etc/apps/*/local/*.conf`, and custom app `default/*.conf`) to the tenant's actual path so blacklists, monitors, certs, and scripts never read/write the main instance, assigns collision-free ports automatically, removes the source GUID, registers the tenant in `/opt/SplunkMLF/conf/instances.db`, runs an automatic cross-instance conflict scan, sets ownership & SELinux contexts, and creates `/etc/systemd/system/splunk_app1.service` (pinning both `SPLUNK_HOME` and `SPLUNK_DB`):
+By default (since `v1.5.0`), `provision` creates a **clean, isolated** tenant instance at `<INSTANCES_DIR>/<name>`:
+- **Strips legacy third-party/custom apps (`Splunk_TA_*`, `TA-*`, customer apps, and built-in app `local/` overrides)** so old `$SPLUNK_HOME` scripts, overlapping inputs, and untracked configs do not pollute the new tenant (pass `--copy-app <NAME>` to selectively include a specific app, or `--copy-all-apps` for legacy full-clone behavior).
+- **Disables `deploymentclient.conf` (`[deployment-client] disabled = true`)** in `etc/system/local/deploymentclient.conf` so a Splunk Deployment Server cannot push default serverclass apps and overwrite/revert your tenant's configs (override with `--keep-deployment-client` only if the tenant has its own dedicated serverclass).
+- **Auto-compiles active `outputs.conf`** from main into the tenant's `etc/system/local/outputs.conf` (so Indexer forwarding works immediately even if main's outputs lived in a custom app) and creates a clean starter `etc/system/local/inputs.conf`.
+- **Rewrites `$SPLUNK_HOME`, `${SPLUNK_HOME}`, `$SPLUNK_DB`, and hardcoded main Splunk paths** (and dereferences any symlinks pointing back to main) to the tenant's actual path, assigns collision-free ports, removes the source GUID, registers the tenant in `/opt/SplunkMLF/conf/instances.db`, runs an automatic cross-instance conflict scan, sets ownership & SELinux `bin_t` contexts, and creates `/etc/systemd/system/<name>.service` (pinning both `SPLUNK_HOME` and `SPLUNK_DB`):
 
 ```bash
-# Basic provision (uses saved SRC_DIR from mlf.conf or auto-detected main Splunk)
+# Clean provision (uses saved SRC_DIR from mlf.conf or auto-detected main Splunk)
 sudo splunkmlf provision splunk_app1
 
 # Provision from a custom source directory (e.g., /mnt/opt/splunk)
 sudo splunkmlf provision splunk_app1 --source /mnt/opt/splunk
+
+# Selectively include one or more specific apps from main
+sudo splunkmlf provision splunk_app1 --copy-app Splunk_TA_cisco
 
 # Provision another tenant with systemd CPU & memory limits
 sudo splunkmlf provision splunk_app2 --cpu-quota 400% --memory-max 8G
@@ -128,6 +135,18 @@ sudo splunkmlf provision splunk_app3 \
 # Preview without making changes
 sudo splunkmlf provision splunk_app1 --dry-run
 ```
+
+> **Already provisioned a tenant with an earlier version (v1.4.x)?** Clean it in-place without losing its GUID or systemd unit:
+> ```bash
+> # Preview which legacy Splunk_TA_* / custom apps will be backed up and removed
+> sudo splunkmlf clean-apps splunk_app1 --dry-run
+>
+> # Back up everything first, remove legacy apps, compile outputs.conf, and disable deploymentclient
+> sudo splunkmlf clean-apps splunk_app1 --yes
+>
+> # Optionally keep a specific app or reset inputs.conf to a clean template
+> sudo splunkmlf clean-apps splunk_app1 --keep-app my_custom_app --reset-inputs --yes
+> ```
 
 > **Running Splunk CLI safely on a tenant**: If your shell profile exports `SPLUNK_HOME=/mnt/opt/splunk`, always run tenant CLI commands via `splunkmlf exec` so `SPLUNK_HOME` and `SPLUNK_DB` stay strictly isolated to that tenant:
 > ```bash
@@ -143,7 +162,8 @@ Before starting a new tenant (or after editing configs), run `check-conflicts` t
 - **Port conflicts** (`mgmtHostPort`, `httpport`, `appServerPorts`, `kvstore`, `splunktcp`, `splunktcp-ssl`, `tcp`, `tcp-ssl`, `udp`, and active HEC `[http]`)
 - **Duplicate active data inputs** (`monitor://`, `batch://`, `script://`, HEC tokens, modular inputs)
 - **Duplicate identities** (`guid` in `instance.cfg`, `serverName` in `server.conf`)
-- **Path leaks (`[PATH LEAK]`)** — any leftover hardcoded main Splunk path (e.g., `/mnt/opt/splunk`) or unresolved `$SPLUNK_HOME` inside a tenant's `.conf` files
+- **Path leaks (`[PATH LEAK]`)** — any leftover hardcoded main Splunk path (e.g., `/mnt/opt/splunk`), unresolved `$SPLUNK_HOME`, or symlink pointing back to `[main]` inside a tenant's config directories
+- **Active Deployment Client (`[DEPLOYMENT CLIENT]`)** — warns if a tenant has an active `deploymentclient.conf` `targetUri` that could let a Deployment Server overwrite or revert tenant configs
 
 ```bash
 sudo splunkmlf check-conflicts
@@ -169,7 +189,7 @@ Once `sudo splunkmlf check-conflicts` passes with 0 conflicts, enable and start 
 sudo systemctl enable --now splunk_app1.service
 ```
 
-> **Aliases**: `create` / `deploy` / `clone` (for `provision`), `compile-config` / `merge-config` (for `compile`), `conflicts` / `check` (for `check-conflicts`).
+> **Aliases**: `create` / `deploy` / `clone` (for `provision`), `clean` (for `clean-apps`), `compile-config` / `merge-config` (for `compile`), `conflicts` / `check` (for `check-conflicts`).
 
 ---
 
@@ -217,13 +237,13 @@ sudo splunkmlf update splunk_app1 --source /mnt/opt/splunk
    - `etc/splunk-launch.conf`
    - `etc/passwd`
    - `etc/auth/` (`splunk.secret`, `server.pem`, and any custom certificates)
-   - `etc/system/local/` (`server.conf`, `web.conf`, `inputs.conf`, `outputs.conf`, etc.)
+   - `etc/system/local/` (`server.conf`, `web.conf`, `inputs.conf`, `outputs.conf`, `deploymentclient.conf`, etc.)
    - `etc/users/`, `etc/licenses/`, `etc/disabled-apps/`
    - `etc/apps/*/local/` and `etc/apps/*/metadata/local.meta`
    - Any tenant-only apps in `etc/apps/` that do not exist in main `/opt/splunk`
-3. Replaces Splunk binaries, libraries, OpenSSL/Python runtimes, and built-in app defaults from main `/opt/splunk` (`rsync --delete` removes obsolete/vulnerable old-version files), while leaving the tenant's `var/` (`fishbucket`, `kvstore`, `modinputs`) intact and blocking main `/opt/splunk`'s `local/` configs from leaking into tenants.
+3. Replaces Splunk binaries, libraries, OpenSSL/Python runtimes, and built-in app defaults from main `/opt/splunk` (`rsync --delete` removes obsolete/vulnerable old-version files), while leaving the tenant's `var/` (`fishbucket`, `kvstore`, `modinputs`) intact, blocking main's `local/` configs from leaking into tenants, and **never re-introducing main's legacy `Splunk_TA_*` / custom apps** that are not installed on the tenant.
 4. Restores the tenant's GUID, `splunk.secret`, `server.pem`, custom certs (while keeping upgraded Splunk default CA bundles), and all tenant configs.
-5. Restores ownership (`chown`) and RHEL SELinux contexts (`restorecon`), then restarts the service if it was running before the update.
+5. Restores ownership (`chown`) and RHEL SELinux `bin_t` contexts (when SELinux is enabled), then restarts the service if it was running before the update.
 
 > **Aliases**: `sync` / `upgrade` (for `update`) and `sync-all` / `upgrade-all` (for `update-all`).
 
