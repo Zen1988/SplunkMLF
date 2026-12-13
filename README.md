@@ -40,9 +40,9 @@ Prerequisites: `rsync` (`sudo dnf install -y rsync` or `sudo yum install -y rsyn
 ### Option 1: Download Release Package (No `git` required)
 
 ```bash
-curl -LO https://github.com/Zen1988/SplunkMLF/releases/latest/download/splunkmlf-v1.5.0.tar.gz
-tar -xzf splunkmlf-v1.5.0.tar.gz
-cd splunkmlf-v1.5.0
+curl -LO https://github.com/Zen1988/SplunkMLF/releases/latest/download/splunkmlf-v1.6.0.tar.gz
+tar -xzf splunkmlf-v1.6.0.tar.gz
+cd splunkmlf-v1.6.0
 sudo ./install.sh
 ```
 
@@ -111,7 +111,7 @@ By default (since `v1.5.0`), `provision` creates a **clean, isolated** tenant in
 - **Strips legacy third-party/custom apps (`Splunk_TA_*`, `TA-*`, customer apps, and built-in app `local/` overrides)** so old `$SPLUNK_HOME` scripts, overlapping inputs, and untracked configs do not pollute the new tenant (pass `--copy-app <NAME>` to selectively include a specific app, or `--copy-all-apps` for legacy full-clone behavior).
 - **Disables `deploymentclient.conf` (`[deployment-client] disabled = true`)** in `etc/system/local/deploymentclient.conf` so a Splunk Deployment Server cannot push default serverclass apps and overwrite/revert your tenant's configs (override with `--keep-deployment-client` only if the tenant has its own dedicated serverclass).
 - **Auto-compiles active `outputs.conf`** from main into the tenant's `etc/system/local/outputs.conf` (so Indexer forwarding works immediately even if main's outputs lived in a custom app) and creates a clean starter `etc/system/local/inputs.conf`.
-- **Rewrites `$SPLUNK_HOME`, `${SPLUNK_HOME}`, `$SPLUNK_DB`, and hardcoded main Splunk paths** (and dereferences any symlinks pointing back to main) to the tenant's actual path, assigns collision-free ports, removes the source GUID, registers the tenant in `/opt/SplunkMLF/conf/instances.db`, runs an automatic cross-instance conflict scan, sets ownership & SELinux `bin_t` contexts, and creates `/etc/systemd/system/<name>.service` (pinning both `SPLUNK_HOME` and `SPLUNK_DB`):
+- **Rewrites hardcoded literal main Splunk paths** (e.g., `/mnt/opt/splunk` → tenant path) and dereferences external symlinks pointing back to main, while keeping `$SPLUNK_HOME` / `$SPLUNK_DB` dynamic inside `.conf` files (resolved cleanly at runtime via `systemd` `Environment=SPLUNK_HOME=...` and `etc/splunk-launch.conf`; pass `--expand-splunk-home-vars` only if you want them expanded), assigns collision-free ports, removes the source GUID, registers the tenant in `/opt/SplunkMLF/conf/instances.db`, sets ownership & SELinux `bin_t` contexts, creates `/etc/systemd/system/<name>.service`, and runs an automatic cross-instance conflict & isolation scan:
 
 ```bash
 # Clean provision (uses saved SRC_DIR from mlf.conf or auto-detected main Splunk)
@@ -162,7 +162,7 @@ Before starting a new tenant (or after editing configs), run `check-conflicts` t
 - **Port conflicts** (`mgmtHostPort`, `httpport`, `appServerPorts`, `kvstore`, `splunktcp`, `splunktcp-ssl`, `tcp`, `tcp-ssl`, `udp`, and active HEC `[http]`)
 - **Duplicate active data inputs** (`monitor://`, `batch://`, `script://`, HEC tokens, modular inputs)
 - **Duplicate identities** (`guid` in `instance.cfg`, `serverName` in `server.conf`)
-- **Path leaks (`[PATH LEAK]`)** — any leftover hardcoded main Splunk path (e.g., `/mnt/opt/splunk`), unresolved `$SPLUNK_HOME`, or symlink pointing back to `[main]` inside a tenant's config directories
+- **Path & Isolation leaks (`[PATH LEAK]`)** — verifies each tenant's `etc/splunk-launch.conf` and `/etc/systemd/system/<tenant>.service` pin `SPLUNK_HOME` and `SPLUNK_DB` to the tenant's own directory, and flags any hardcoded literal main Splunk path (e.g., `/mnt/opt/splunk`) or symlink pointing back to `[main]` (normal `$SPLUNK_HOME` variables inside `.conf` files are allowed)
 - **Active Deployment Client (`[DEPLOYMENT CLIENT]`)** — warns if a tenant has an active `deploymentclient.conf` `targetUri` that could let a Deployment Server overwrite or revert tenant configs
 
 ```bash

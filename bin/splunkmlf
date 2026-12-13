@@ -28,7 +28,7 @@
 
 set -euo pipefail
 
-MLF_VERSION="1.5.0"
+MLF_VERSION="1.6.0"
 
 # ------------------------------- Defaults -------------------------------------
 MLF_HOME="${MLF_HOME:-/opt/SplunkMLF}"
@@ -104,9 +104,10 @@ Commands:
                               Aliases: compile-config, merge-config
   check-conflicts [opts]      Scan main Splunk + ALL tenant instances for
                               conflicting listener ports, duplicate active
-                              inputs, duplicate GUID/serverName, and tenant
-                              path leaks ($SPLUNK_HOME or main path refs),
-                              pointing to exact file paths and line numbers.
+                              inputs, duplicate GUID/serverName, hardcoded main
+                              path leaks/symlinks, SPLUNK_HOME isolation in
+                              splunk-launch.conf & systemd units, and active
+                              tenant deploymentclient.conf.
                               Aliases: conflicts, check
   exec <name> <args...>       Run a tenant's bin/splunk CLI with isolated
                               SPLUNK_HOME and SPLUNK_DB (ignores shell env).
@@ -140,8 +141,9 @@ Provision / Update Options:
                               (repeatable: --copy-app TA-foo --copy-app TA-bar)
       --copy-all-apps         Legacy mode: copy ALL apps & inputs.conf from main
       --keep-deployment-client Do NOT disable deploymentclient.conf on tenant
-      --keep-splunk-home-vars Do NOT expand $SPLUNK_HOME / $SPLUNK_DB to actual
-                              tenant path in copied .conf files during provision
+      --expand-splunk-home-vars Expand $SPLUNK_HOME / $SPLUNK_DB to literal
+                              tenant paths in .conf files (off by default since
+                              systemd + splunk-launch.conf isolate SPLUNK_HOME)
       --cpu-quota PCT         systemd CPUQuota for this tenant (e.g., 400%)
       --memory-max SIZE       systemd MemoryMax for this tenant (e.g., 8G)
       --no-systemd            Skip creating/managing systemd unit file
@@ -750,8 +752,9 @@ restore_instance_state() {
     done
   fi
 
-  # Safety check: ensure SPLUNK_HOME points to dst
+  # Safety check: ensure SPLUNK_HOME and SPLUNK_DB point to dst
   set_kv_value "$dst/etc/splunk-launch.conf" "SPLUNK_HOME" "$dst"
+  set_kv_value "$dst/etc/splunk-launch.conf" "SPLUNK_DB" "$dst/var/lib/splunk"
 
   # Clear stale PID/lock files
   if [[ -d "$dst/var/run/splunk" ]]; then
@@ -812,12 +815,13 @@ EOF
   log "Systemd unit created. Enable at boot: sudo systemctl enable ${svc}.service"
 }
 
-# Rewrites $SPLUNK_HOME, ${SPLUNK_HOME}, $SPLUNK_DB, ${SPLUNK_DB}, and hardcoded
-# <src_dir> references to the tenant's actual <dst_dir> path across tenant .conf
-# files so blacklists, monitors, certs, and scripts never touch the main instance.
-# Args: <src_dir> <dst_dir> <scope: all|custom_defaults> <expand_vars: true|false>
+# Rewrites hardcoded literal <src_dir> references to <dst_dir> across tenant .conf
+# files (and optionally expands $SPLUNK_HOME / $SPLUNK_DB when expand_vars=true).
+# By default $SPLUNK_HOME / $SPLUNK_DB are left intact because systemd and
+# etc/splunk-launch.conf pin them to <dst_dir> at runtime.
+# Args: <src_dir> <dst_dir> <scope: all|custom_defaults> <expand_vars: false|true>
 rewrite_tenant_paths() {
-  local src="$1" dst="$2" scope="${3:-all}" expand_vars="${4:-true}"
+  local src="$1" dst="$2" scope="${3:-all}" expand_vars="${4:-false}"
   local dst_db="${dst}/var/lib/splunk"
   local files=() f app_dir app_name
 
@@ -1036,7 +1040,7 @@ cmd_provision_or_update() {
   local copy_apps=()
   local copy_all_apps="false"
   local keep_deployment_client="false"
-  local expand_splunk_vars="true"
+  local expand_splunk_vars="false"
   local cpu_quota="$SYSTEMD_CPU_QUOTA"
   local mem_max="$SYSTEMD_MEMORY_MAX"
   local manage_systemd="true"
@@ -1068,6 +1072,7 @@ cmd_provision_or_update() {
       --copy-app)               [[ -n "${2:-}" ]] || die "--copy-app requires an app name"; copy_apps+=("${2}"); shift 2 ;;
       --copy-all-apps)          copy_all_apps="true"; shift ;;
       --keep-deployment-client) keep_deployment_client="true"; shift ;;
+      --expand-splunk-home-vars) expand_splunk_vars="true"; shift ;;
       --keep-splunk-home-vars)  expand_splunk_vars="false"; shift ;;
       --cpu-quota)              cpu_quota="${2:-}"; shift 2 ;;
       --memory-max)             mem_max="${2:-}"; shift 2 ;;
@@ -1346,7 +1351,11 @@ cmd_provision_or_update() {
       warn "Keeping deploymentclient.conf active (--keep-deployment-client); ensure this tenant has a dedicated Deployment Server serverclass so configs are not reverted."
     fi
 
-    log "Rewriting \$SPLUNK_HOME / \$SPLUNK_DB and source path references to actual tenant path ($dst_dir)..."
+    if [[ "$expand_splunk_vars" == "true" ]]; then
+      log "Rewriting \$SPLUNK_HOME / \$SPLUNK_DB and hardcoded main path ($src_dir) references to tenant path ($dst_dir)..."
+    else
+      log "Rewriting any hardcoded main Splunk path ($src_dir) references to tenant path ($dst_dir) (leaving \$SPLUNK_HOME / \$SPLUNK_DB dynamic)..."
+    fi
     rewrite_tenant_paths "$src_dir" "$dst_dir" "all" "$expand_splunk_vars"
 
     log "Configuring tenant identity and ports for '$inst_name'..."
@@ -1379,20 +1388,20 @@ cmd_provision_or_update() {
   registry_upsert "$inst_name" "$dst_dir" "$service_name" "$src_dir" "$splunk_user" "$splunk_group"
   log "Registered '$inst_name' in $REGISTRY_FILE"
 
-  # On initial provision, run full cross-instance conflict check (main + all tenants)
-  if [[ "$existing_target" == "false" ]]; then
-    if ! run_conflict_check "$src_dir" "true"; then
-      warn "Conflicts detected above! Split/adjust conflicting ports & inputs before starting '${service_name}.service'."
-      warn "Tip: Run 'sudo splunkmlf compile --source $src_dir' to compile all active inputs.conf/outputs.conf with source file:line comments."
-    fi
-  fi
-
   # Ownership, Parent Traversal, & SELinux (RHEL)
   apply_tenant_ownership_and_selinux "$dst_dir" "$splunk_user" "$splunk_group"
 
   # Systemd service unit
   if [[ "$manage_systemd" == "true" ]] && command -v systemctl >/dev/null 2>&1; then
     write_systemd_unit "$service_name" "$dst_dir" "$splunk_user" "$splunk_group" "$cpu_quota" "$mem_max"
+  fi
+
+  # On initial provision, run full cross-instance conflict & isolation check (main + all tenants)
+  if [[ "$existing_target" == "false" ]]; then
+    if ! run_conflict_check "$src_dir" "true"; then
+      warn "Conflicts detected above! Split/adjust conflicting ports & inputs before starting '${service_name}.service'."
+      warn "Tip: Run 'sudo splunkmlf compile --source $src_dir' to compile all active inputs.conf/outputs.conf with source file:line comments."
+    fi
   fi
 
   # Start logic
@@ -1664,7 +1673,7 @@ cmd_clean_apps() {
   local keep_apps=()
   local reset_inputs="false"
   local keep_deployment_client="false"
-  local expand_splunk_vars="true"
+  local expand_splunk_vars="false"
   local confirm="false"
   local manage_systemd="true"
   local dry_run="false"
@@ -1685,6 +1694,7 @@ cmd_clean_apps() {
       --keep-app)               [[ -n "${2:-}" ]] || die "--keep-app requires an app name"; keep_apps+=("${2}"); shift 2 ;;
       --reset-inputs)           reset_inputs="true"; shift ;;
       --keep-deployment-client) keep_deployment_client="true"; shift ;;
+      --expand-splunk-home-vars) expand_splunk_vars="true"; shift ;;
       --keep-splunk-home-vars)  expand_splunk_vars="false"; shift ;;
       --no-systemd)             manage_systemd="false"; shift ;;
       --yes)                    confirm="true"; shift ;;
@@ -1828,6 +1838,8 @@ cmd_clean_apps() {
   fi
 
   rewrite_tenant_paths "$src_dir" "$dst_dir" "all" "$expand_splunk_vars"
+  set_kv_value "$dst_dir/etc/splunk-launch.conf" "SPLUNK_HOME" "$dst_dir"
+  set_kv_value "$dst_dir/etc/splunk-launch.conf" "SPLUNK_DB" "$dst_dir/var/lib/splunk"
   apply_tenant_ownership_and_selinux "$dst_dir" "$splunk_user" "$splunk_group"
 
   log "Pre-clean backup preserved at: $LAST_BACKUP_PATH"
@@ -2407,13 +2419,80 @@ extract_instance_conflicts() {
   fi
 }
 
-# Scan a tenant's .conf files for leftover hardcoded main-instance paths,
-# unresolved $SPLUNK_HOME variables, or symlinks pointing back to [main].
+# Scan a tenant for REAL path-isolation leaks:
+#   1. etc/splunk-launch.conf SPLUNK_HOME / SPLUNK_DB mismatch
+#   2. systemd unit Environment=SPLUNK_HOME / SPLUNK_DB mismatch (if unit exists)
+#   3. Symlinks in etc/system/local or etc/apps pointing back into [main]
+#   4. Hardcoded literal [main] paths inside tenant .conf files
+# Note: $SPLUNK_HOME / $SPLUNK_DB variables inside .conf files are valid and NOT
+# flagged, because systemd + splunk-launch.conf resolve them to the tenant dir.
 scan_tenant_path_leaks() {
-  local inst_label="$1" sdir="$2" main_src="$3" out_records="$4"
+  local inst_label="$1" sdir="$2" main_src="$3" out_records="$4" inst_svc="${5:-$1}"
   local files=() f app_dir app_name link target
+  local norm_sdir
+  norm_sdir="$(normalize_path "$sdir")"
 
-  # Check for symlinks in etc/system/local or etc/apps pointing back into main Splunk
+  # 1. Verify etc/splunk-launch.conf pins SPLUNK_HOME and SPLUNK_DB to this tenant
+  local launch_f="$sdir/etc/splunk-launch.conf"
+  if [[ ! -f "$launch_f" ]]; then
+    printf 'PATHLEAK|Missing etc/splunk-launch.conf (SPLUNK_HOME not pinned to %s)|%s|splunk-launch.conf|%s\n' \
+      "$norm_sdir" "$inst_label" "$launch_f" >> "$out_records"
+  else
+    local lh ld
+    lh="$(awk -F= '/^[[:space:]]*SPLUNK_HOME[[:space:]]*=/{v=$2; sub(/^[[:space:]]+/,"",v); sub(/[[:space:]\r]+$/,"",v); gsub(/^"|"$/,"",v); res=v} END{print res}' "$launch_f")"
+    ld="$(awk -F= '/^[[:space:]]*SPLUNK_DB[[:space:]]*=/{v=$2; sub(/^[[:space:]]+/,"",v); sub(/[[:space:]\r]+$/,"",v); gsub(/^"|"$/,"",v); res=v} END{print res}' "$launch_f")"
+    [[ -n "$lh" ]] && lh="$(normalize_path "$lh")"
+    [[ -n "$ld" ]] && ld="$(normalize_path "$ld")"
+    if [[ "$lh" != "$norm_sdir" ]]; then
+      printf 'PATHLEAK|splunk-launch.conf SPLUNK_HOME mismatch (got %s, expected %s)|%s|splunk-launch.conf|%s\n' \
+        "${lh:-<unset>}" "$norm_sdir" "$inst_label" "$launch_f" >> "$out_records"
+    fi
+    if [[ -z "$ld" || ( "$ld" != "$norm_sdir/var/lib/splunk" && "$ld" != "$norm_sdir/"* ) ]]; then
+      printf 'PATHLEAK|splunk-launch.conf SPLUNK_DB mismatch (got %s, expected %s/var/lib/splunk)|%s|splunk-launch.conf|%s\n' \
+        "${ld:-<unset>}" "$norm_sdir" "$inst_label" "$launch_f" >> "$out_records"
+    fi
+  fi
+
+  # 2. Verify systemd unit (when present) pins Environment=SPLUNK_HOME & SPLUNK_DB
+  local systemd_dir="${MLF_SYSTEMD_DIR:-/etc/systemd/system}"
+  local unit_f="${systemd_dir}/${inst_svc}.service"
+  if [[ -f "$unit_f" ]]; then
+    local sh sd
+    sh="$(awk '
+      /^[[:space:]]*Environment[[:space:]]*=/ {
+        line = $0; sub(/^[^=]*=/, "", line); sub(/\r$/, "", line)
+        n = split(line, toks, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) {
+          t = toks[i]; gsub(/^"|"$/, "", t)
+          if (t ~ /^SPLUNK_HOME=/) { sub(/^SPLUNK_HOME=/, "", t); res = t }
+        }
+      }
+      END { print res }
+    ' "$unit_f")"
+    sd="$(awk '
+      /^[[:space:]]*Environment[[:space:]]*=/ {
+        line = $0; sub(/^[^=]*=/, "", line); sub(/\r$/, "", line)
+        n = split(line, toks, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) {
+          t = toks[i]; gsub(/^"|"$/, "", t)
+          if (t ~ /^SPLUNK_DB=/) { sub(/^SPLUNK_DB=/, "", t); res = t }
+        }
+      }
+      END { print res }
+    ' "$unit_f")"
+    [[ -n "$sh" ]] && sh="$(normalize_path "$sh")"
+    [[ -n "$sd" ]] && sd="$(normalize_path "$sd")"
+    if [[ "$sh" != "$norm_sdir" ]]; then
+      printf 'PATHLEAK|systemd unit Environment=SPLUNK_HOME mismatch (got %s, expected %s)|%s|%s.service|%s\n' \
+        "${sh:-<unset>}" "$norm_sdir" "$inst_label" "$inst_svc" "$unit_f" >> "$out_records"
+    fi
+    if [[ -z "$sd" || ( "$sd" != "$norm_sdir/var/lib/splunk" && "$sd" != "$norm_sdir/"* ) ]]; then
+      printf 'PATHLEAK|systemd unit Environment=SPLUNK_DB mismatch (got %s, expected %s/var/lib/splunk)|%s|%s.service|%s\n' \
+        "${sd:-<unset>}" "$norm_sdir" "$inst_label" "$inst_svc" "$unit_f" >> "$out_records"
+    fi
+  fi
+
+  # 3. Check for symlinks in etc/system/local or etc/apps pointing back into main Splunk
   if [[ -n "$main_src" ]]; then
     local link_dirs=()
     [[ -d "$sdir/etc/system/local" ]] && link_dirs+=("$sdir/etc/system/local")
@@ -2430,6 +2509,7 @@ scan_tenant_path_leaks() {
     fi
   fi
 
+  # 4. Check for hardcoded literal main Splunk path references inside tenant .conf files
   [[ -f "$sdir/etc/splunk-launch.conf" ]] && files+=("$sdir/etc/splunk-launch.conf")
   if [[ -d "$sdir/etc/system/local" ]]; then
     while IFS= read -r f; do
@@ -2472,9 +2552,6 @@ scan_tenant_path_leaks() {
       if ($0 ~ /^[[:space:]]*#/ || $0 ~ /^[[:space:]]*$/) next
       if (has_exact_path($0, main_src)) {
         printf "PATHLEAK|Hardcoded main path (%s) in tenant config|%s|path-leak|%s:%d\n", main_src, inst, FILENAME, FNR
-      }
-      if ($0 ~ /\$\{?SPLUNK_HOME\}?([^A-Za-z0-9_]|$)/) {
-        printf "PATHLEAK|Unresolved $SPLUNK_HOME variable in tenant config|%s|path-leak|%s:%d\n", inst, FILENAME, FNR
       }
     }
   ' "${files[@]}" >> "$out_records"
@@ -2540,18 +2617,20 @@ run_conflict_check() {
     scanned=$((scanned + 1))
   fi
 
-  local inst_name reg_line inst_dir
+  local inst_name reg_line inst_dir inst_svc
   while IFS= read -r inst_name; do
     [[ -n "$inst_name" ]] || continue
     reg_line="$(registry_get "$inst_name")"
     if [[ -n "$reg_line" ]]; then
-      inst_dir="$(printf '%s' "$reg_line" | awk -F'|' '{print $2}')"
+      IFS='|' read -r _ inst_dir inst_svc _ _ _ _ <<< "$reg_line"
+      inst_svc="${inst_svc:-$inst_name}"
     else
       inst_dir="${INSTANCES_DIR}/${inst_name}"
+      inst_svc="$inst_name"
     fi
     [[ -d "$inst_dir/etc" ]] || continue
     extract_instance_conflicts "$inst_name" "$inst_dir" "$records_file"
-    scan_tenant_path_leaks "$inst_name" "$inst_dir" "$base_src" "$records_file"
+    scan_tenant_path_leaks "$inst_name" "$inst_dir" "$base_src" "$records_file" "$inst_svc"
     scan_tenant_deployment_client "$inst_name" "$inst_dir" "$records_file"
     scanned=$((scanned + 1))
   done <<< "$(list_all_instance_names)"
@@ -2560,6 +2639,10 @@ run_conflict_check() {
     rm -f "$records_file"
     warn "No Splunk instances found to check."
     return 0
+  fi
+
+  if [[ "$quiet_clean" != "true" && -n "${SPLUNK_HOME:-}" ]]; then
+    warn "Note: Your shell exports SPLUNK_HOME=${SPLUNK_HOME}. Always manage tenants via 'systemctl' or 'sudo splunkmlf exec <tenant> ...' so manual CLI runs do not target main."
   fi
 
   local report
